@@ -7,6 +7,7 @@
     "download:ios": "xcodebuild -downloadPlatform iOS",
     "setup:ios": "node setup-ios.js",
     "verify:ios": "node verify-ios.js",
+    "verify:ios:driver": "node verify-ios-driver.js",
     "drive": "node drive.js",
     "start": "PLAYWRIGHT_BROWSERS_PATH=0 node server.js",
     "test": "PLAYWRIGHT_BROWSERS_PATH=0 node --test test.js benchmark.test.js ui.test.js drive.test.js setup-ios.test.js"

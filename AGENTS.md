@@ -43,19 +43,19 @@ Plugin distribution and emulation need no admin changes; local host repairs are 
 ```sh
 npm run setup:ios
 npm run verify:ios
-node drive.js http://127.0.0.1:3000 --mode ios \
-  --action '{"action":"show"}' --capture "$TMPDIR/device-lab-ios.png"
+npm run verify:ios:driver -- --capture "$TMPDIR/device-lab-ios.png"
 ```
 
 `setup:ios` creates only `Device Lab — iPhone 13 mini` and records its UDID in `.simulator-id`. `DEVICE_LAB_SIMULATOR_ID_FILE` overrides that file path for isolated tests; tests use a nonexistent scratch path so a configured production Simulator is never booted. Safari input happens in Apple Simulator. Metrics, benchmarks and throttling are emulation-only; do not invent them for iOS mode.
 
 ## Done when
 
-`npm test` and `python3 scripts/verify-headless-recovery.test.py` pass, and the Rune smoke reports `Dev, On` with no Home warnings. For UI changes, also run the headless recovery check below; it exercises both mode controls at three widths. Run live Safari verification only when the optional runtime is configured.
+`npm test` and `python3 scripts/verify-headless-recovery.test.py` pass, and the Rune smoke reports `Dev, On` with no Home warnings. For UI changes, also run the headless recovery check below; it exercises both mode controls at three widths. For iOS changes, run both live Safari checks below when the optional runtime is configured.
 
 ## Feedback loop
 
 - Native recovery, headless: after `npm install && npm run setup`, run `python3 scripts/verify-headless-recovery.py --opencode "$(command -v opencode)"` from `device-lab/`. A complete trusted OpenCode engine and CEF cache must already exist locally (or pass `--engine-root`); the script copies them, removes the scratch copy after an otherwise clean cleanup, and refuses external proxy traffic rather than downloading. It uses the pristine plugin and companion, never focuses the visible app, and prints its preserved artifact directory. Exit 0 requires the exact error, switch-back metrics, three widths, offline/source integrity and cleanup; exit 1 is failure or interruption and exit 2 is usage. The Simulator ID file is an isolated nonexistent scratch path, so production configuration is never read or booted.
+- Real Safari, with the optional runtime configured: `npm run verify:ios` checks the Safari request, PNG geometry and a red center pixel. `npm run verify:ios:driver -- --capture "$TMPDIR/device-lab-ios.png"` checks the agent JSON boundary and preserves a PNG for visual inspection. Both use only the dedicated device without `show` or window focus; confirm `xcrun simctl list devices booted` is empty and no `device-lab-ios-*` or `device-lab-verify-ios-*` temporary directories remain.
 - The host can report two session-header overflows and an intentional 4 pt `side-region-clip` elevation bleed with an open side panel. The script records these separately; Device Lab-pathed warnings and toolbar overflow are failures.
 
 ## Layout

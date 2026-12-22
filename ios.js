@@ -1,7 +1,9 @@
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { once } from "node:events";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const name = "Device Lab — iPhone 13 mini";
 const type = "com.apple.CoreSimulator.SimDeviceType.iPhone-13-mini";
@@ -81,6 +83,16 @@ export async function openSafari(url) {
             active = false;
         }
     };
+    const capture = async () => {
+        const directory = await mkdtemp(join(tmpdir(), "device-lab-ios-"));
+        const file = join(directory, "frame.png");
+        try {
+            await simctl(["io", udid, "screenshot", "--type=png", "--display", "internal", file], { timeout: 30000 });
+            return await readFile(file);
+        } finally {
+            await rm(directory, { recursive: true, force: true });
+        }
+    };
     try {
         release = await acquire();
         const device = await dedicated();
@@ -95,7 +107,21 @@ export async function openSafari(url) {
             }
         }
         await simctl(["bootstatus", udid, "-b"], { timeout: 180000 });
+        // openurl returns before Safari renders, and white chrome can be stable during first launch.
+        const baseline = await capture();
         await simctl(["openurl", udid, target.href], { timeout: 30000 });
+        const opened = Date.now();
+        let previous = baseline;
+        let changed = false;
+        const deadline = opened + 45000;
+        while (Date.now() < deadline) {
+            const current = await capture();
+            if (!changed && current.equals(baseline)) continue;
+            changed = true;
+            if (current.equals(previous) && Date.now() - opened >= 15000) break;
+            previous = current;
+        }
+        if (!changed) throw Error("Safari did not render a new frame within 45 seconds.");
     } catch (error) {
         await stop().catch(() => {});
         throw error;
@@ -103,7 +129,7 @@ export async function openSafari(url) {
     return {
         frame: async () => {
             if (closed) throw Error("Simulator session is closed.");
-            return simctl(["io", udid, "screenshot", "--type=png", "-"], { timeout: 30000, encoding: "buffer" });
+            return capture();
         },
         show: async () => {
             if (closed) throw Error("Simulator session is closed.");
