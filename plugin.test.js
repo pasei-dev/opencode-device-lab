@@ -287,20 +287,23 @@ test("session RPC downloads require host approval before starting either job", a
         assertPermission: async () => { throw Error("approval denied"); },
     });
     const sessionId = "session-rpc";
+    const agent = "agent-rpc";
 
-    await assert.rejects(harness.handlers.agentInstallBrowser({ sessionId, download: true }), /approval denied/);
-    await assert.rejects(harness.handlers.agentInstallSimulator({ sessionId, deviceType, download: true }), /approval denied/);
+    await assert.rejects(harness.handlers.agentInstallBrowser({ sessionId, agent, download: true }), /approval denied/);
+    await assert.rejects(harness.handlers.agentInstallSimulator({ sessionId, agent, deviceType, download: true }), /approval denied/);
 
     assert.deepEqual(starts, []);
     assert.deepEqual(harness.permissionCalls, [
         {
             sessionID: sessionId,
+            agent,
             action: "device_lab.install_browser.download",
             resources: ["chromium"],
             metadata: { download: true },
         },
         {
             sessionID: sessionId,
+            agent,
             action: "device_lab.install_ios.download",
             resources: [deviceType],
             metadata: { deviceType },
@@ -334,9 +337,11 @@ test("approved session RPC downloads forward only installer inputs", async () =>
         },
     });
 
-    assert.equal(await harness.handlers.agentInstallBrowser({ sessionId: "session-browser", download: true }), browserJob);
+    assert.equal(await harness.handlers.agentInstallBrowser({
+        sessionId: "session-browser", agent: "agent-browser", download: true,
+    }), browserJob);
     assert.equal(await harness.handlers.agentInstallSimulator({
-        sessionId: "session-simulator", deviceType, download: true,
+        sessionId: "session-simulator", agent: "agent-simulator", deviceType, download: true,
     }), simulatorJob);
     assert.deepEqual(starts, [
         { method: "browser", input: { download: true } },
@@ -345,12 +350,14 @@ test("approved session RPC downloads forward only installer inputs", async () =>
     assert.deepEqual(harness.permissionCalls, [
         {
             sessionID: "session-browser",
+            agent: "agent-browser",
             action: "device_lab.install_browser.download",
             resources: ["chromium"],
             metadata: { download: true },
         },
         {
             sessionID: "session-simulator",
+            agent: "agent-simulator",
             action: "device_lab.install_ios.download",
             resources: [deviceType],
             metadata: { deviceType },

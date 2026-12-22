@@ -43,8 +43,10 @@ module.exports = plugin.defineWindow((ctx) => {
         ] },
     };
 
-    async function rpc(method, input = {}, timeout = 30) {
-        const response = await Server.RpcAsync("device-lab", method, input, { timeout, server: "local" });
+    async function rpc(method, input = {}, timeout = 30, directory = "") {
+        const response = await Server.RpcAsync("device-lab", method, input, {
+            timeout, server: "local", ...(directory ? { directory } : {}),
+        });
         const body = response.json;
         if (!response.ok) {
             throw Object.assign(
@@ -435,6 +437,15 @@ module.exports = plugin.defineWindow((ctx) => {
             throw Error("Wait for the current Device Lab setup to finish or cancel it first.");
     }
 
+    function agentIdentity(sessionId, context) {
+        const session = Sessions.Get(sessionId, "local");
+        return {
+            sessionId,
+            directory: session?.directory || context.directory || "",
+            agentId: session?.agent || "",
+        };
+    }
+
     async function agentNativeAction(args, context) {
         const sessionId = context.targetSessionId || context.sessionId;
         if (!sessionId) throw Error("Device Lab requires a session.");
@@ -474,7 +485,7 @@ module.exports = plugin.defineWindow((ctx) => {
             if (args.download !== true) throw Error("Explicit Chromium download approval is required.");
             if (state.config.mode !== "emulate") throw Error("Switch to Device emulation before Chromium setup.");
             assertSetupIdle(sessionId, state);
-            task.spawn(() => setupBrowser(state, { sessionId }));
+            task.spawn(() => setupBrowser(state, agentIdentity(sessionId, context)));
             return nativeResult(sessionId, args.action, state);
         }
         if (args.action === "cancel_chromium_setup") {
@@ -492,7 +503,7 @@ module.exports = plugin.defineWindow((ctx) => {
             if (state.config.mode !== "ios") throw Error("Switch to Apple Simulator mode before iOS setup.");
             assertSetupIdle(sessionId, state);
             task.spawn(() => setupIOS(state, {
-                sessionId, deviceType: args.deviceType, download: args.download,
+                ...agentIdentity(sessionId, context), deviceType: args.deviceType, download: args.download,
             }));
             return nativeResult(sessionId, args.action, state);
         }
@@ -726,7 +737,10 @@ module.exports = plugin.defineWindow((ctx) => {
                 if (!approved || state.browserCancelled || !current()) return;
             }
             job = agent
-                ? await rpc("agentInstallBrowser", { sessionId: agent.sessionId, download: true }, 300)
+                ? await rpc("agentInstallBrowser", {
+                    sessionId: agent.sessionId, download: true,
+                    ...(agent.agentId ? { agent: agent.agentId } : {}),
+                }, 300, agent.directory)
                 : await rpc("installBrowser", { download: true });
             if (state.browserCancelled || !current()) {
                 await finishLateBrowserCancellation(state, job);
@@ -902,7 +916,8 @@ module.exports = plugin.defineWindow((ctx) => {
             job = agent
                 ? await rpc("agentInstallSimulator", {
                     sessionId: agent.sessionId, deviceType, download: agent.download,
-                }, 300)
+                    ...(agent.agentId ? { agent: agent.agentId } : {}),
+                }, 300, agent.directory)
                 : await rpc("installSimulator", { deviceType, download: true });
             if (state.cancelled || !current()) {
                 await finishLateIOSCancellation(state, job);

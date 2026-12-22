@@ -25,10 +25,12 @@ const downloadInput = {
     required: ["download"],
     additionalProperties: false,
 };
+const agentField = { type: "string", minLength: 1, maxLength: 128 };
 const agentBrowserInput = {
     type: "object",
     properties: {
         sessionId: { type: "string", minLength: 1, maxLength: 128 },
+        agent: agentField,
         download: { type: "boolean", const: true },
     },
     required: ["sessionId", "download"],
@@ -38,6 +40,7 @@ const agentSimulatorInput = {
     type: "object",
     properties: {
         sessionId: { type: "string", minLength: 1, maxLength: 128 },
+        agent: agentField,
         deviceType: { type: "string", minLength: 1, maxLength: 256 },
         download: { type: "boolean" },
     },

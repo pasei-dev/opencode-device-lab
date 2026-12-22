@@ -654,6 +654,7 @@ async function checkRpcAndBrowserJobs() {
 
     const agentInstall = rpcOutput(await rpc("agentInstallSimulator", {
         sessionId: state.sessionId,
+        agent: "lead",
         deviceType: "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro",
         download: false,
     }));

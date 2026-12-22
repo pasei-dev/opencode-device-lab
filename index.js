@@ -76,6 +76,7 @@ export function createDeviceLabPlugin({
                 agentInstallBrowser: async input => {
                     await ctx.permission.assert({
                         sessionID: input.sessionId,
+                        ...(input.agent ? { agent: input.agent } : {}),
                         action: browserDownloadAction,
                         resources: ["chromium"],
                         metadata: { download: true },
@@ -90,6 +91,7 @@ export function createDeviceLabPlugin({
                     if (input.download === true) {
                         await ctx.permission.assert({
                             sessionID: input.sessionId,
+                            ...(input.agent ? { agent: input.agent } : {}),
                             action: downloadAction,
                             resources: [input.deviceType],
                             metadata: { deviceType: input.deviceType },

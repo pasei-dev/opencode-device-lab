@@ -139,7 +139,10 @@ function createHarness(options = {}) {
                     : { ok: true, json: { output: value } });
             },
         },
-        Sessions: { Routed: () => ({ id: sessionId }) },
+        Sessions: {
+            Routed: () => ({ id: sessionId }),
+            Get: id => ({ id, directory: "/workspace", agent: "lead" }),
+        },
         Theme: {
             Resolve: () => "#11223344",
             Changed: { Connect() {} },
@@ -1307,8 +1310,9 @@ test("MCP Chromium setup returns before its RPC, renders progress, and polls to 
 
     const installs = h.method("agentInstallBrowser");
     assert.equal(installs.length, 1);
-    assert.deepEqual({ ...installs[0].input }, { sessionId, download: true });
+    assert.deepEqual({ ...installs[0].input }, { sessionId, download: true, agent: "lead" });
     assert.equal(installs[0].options.server, "local");
+    assert.equal(installs[0].options.directory, "/workspace");
     assert.equal(h.method("installBrowser").length, 0);
     assert.equal(h.confirmations.length, 0);
     assert.equal(h.selections.length, 0);
@@ -1452,8 +1456,9 @@ test("MCP iOS setup honors explicit download booleans, renders progress, and sel
 
         const installs = h.method("agentInstallSimulator");
         assert.equal(installs.length, 1);
-        assert.deepEqual({ ...installs[0].input }, { sessionId, deviceType: iosDeviceType, download });
+        assert.deepEqual({ ...installs[0].input }, { sessionId, deviceType: iosDeviceType, download, agent: "lead" });
         assert.equal(installs[0].options.server, "local");
+        assert.equal(installs[0].options.directory, "/workspace");
         assert.equal(h.method("installSimulator").length, 0);
         assert.equal(h.confirmations.length, 0, `download=${download} needs no confirmation dialog`);
         assert.equal(h.selections.length, 0, `download=${download} needs no model dialog`);
