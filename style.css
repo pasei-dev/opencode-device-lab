@@ -75,10 +75,44 @@ main { flex: 1; min-height: 0; display: grid; place-items: center; overflow: hid
 [data-device="se"] .camera { top: 39px; width: 60px; height: 6px; border-radius: 6px; background: #242529 }
 [data-device="se"] .camera::after { top: -2px; left: -32px }
 [data-device="se"] .home { bottom: 14px; width: 54px; height: 54px; background: #090909; border-radius: 50%; border: 2px solid #494a4d }
+/* Apple's chrome: corner artwork, bezel bands and buttons read from the host
+   Xcode at runtime, with the display mask clipping the Simulator frame. */
+#shell { display: none }
+#phone[data-chrome="true"] {
+  padding: var(--bezel, 66px);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+#phone[data-chrome="true"] #shell { display: block; position: absolute; inset: 0; z-index: 0; pointer-events: none }
+#phone[data-chrome="true"] .hardware, #phone[data-chrome="true"] #cutout { display: none }
+/* The corner artwork's arc is 0.62 of the tile, measured from the PDF alpha. */
+#shell .base {
+  position: absolute; inset: 0; background: #040506;
+  border-radius: calc(var(--tile) * 0.622);
+}
+#shell .corner { position: absolute; width: var(--tile); height: var(--tile) }
+#shell .corner[data-part="topLeft"] { left: 0; top: 0 }
+#shell .corner[data-part="topRight"] { right: 0; top: 0 }
+#shell .corner[data-part="bottomLeft"] { left: 0; bottom: 0 }
+#shell .corner[data-part="bottomRight"] { right: 0; bottom: 0 }
+#shell .edge { position: absolute; background: #060709 }
+#shell .edge.top { left: var(--tile); right: var(--tile); top: 0; height: var(--bezel) }
+#shell .edge.bottom { left: var(--tile); right: var(--tile); bottom: 0; height: var(--bezel) }
+#shell .edge.left { top: var(--tile); bottom: var(--tile); left: 0; width: var(--bezel) }
+#shell .edge.right { top: var(--tile); bottom: var(--tile); right: 0; width: var(--bezel) }
+#shell .button { position: absolute }
+#phone[data-chrome="true"] #screen {
+  position: relative; z-index: 1; border-radius: 0; background: #000;
+  mask-image: var(--mask); mask-size: 100% 100%; mask-repeat: no-repeat;
+  -webkit-mask-image: var(--mask); -webkit-mask-size: 100% 100%; -webkit-mask-repeat: no-repeat;
+}
 #phone.bare { padding: 0; box-shadow: 0 0 0 1px #8885; border-radius: 0 }
 .bare .hardware { display: none }
 .bare #screen { border-radius: 0 }
 .bare #cutout { display: none }
+.bare #shell { display: none !important }
+.bare #screen { mask-image: none; -webkit-mask-image: none }
 
 #cutout { display: none }
 [data-device="ios"] #cutout {

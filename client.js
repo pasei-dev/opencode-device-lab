@@ -6,6 +6,7 @@ const output = $("output");
 const phone = $("#phone");
 const screen = $("#screen");
 const frame = $("#frame");
+const shell = $("#shell");
 const standalone = location.hash !== "#rune" && !window.opencode?.postMessage;
 let config = { mode: "emulate", device: "mini", landscape: false, bare: false, cpu: 1, network: "native", url: "" };
 let id;
@@ -15,6 +16,10 @@ let scroll = 0;
 let scrolling = false;
 let actualSize;
 let device;
+let chrome;
+let iosImages = false;
+let chromeDevice;
+let chromePromise;
 let refreshTimer;
 let refreshing = false;
 let inventory = { configured: null, devices: [], deviceTypes: [] };
@@ -73,7 +78,6 @@ function sync() {
     for (const key of ["mode", "device", "cpu", "network"]) $("#" + key).value = String(config[key]);
     for (const control of form.elements) control.disabled = locked;
     for (const key of ["device", "cpu", "network", "rotate"]) $("#" + key).disabled = locked || ios;
-    $("#show").hidden = !ios;
     const simulatorControls = standalone && ios;
     $("#simulator").hidden = !simulatorControls || !inventory.devices.length;
     $("#create-simulator").hidden = !simulatorControls || inventory.devices.length > 0;
@@ -93,6 +97,63 @@ function sync() {
     browserStatus.hidden = !browserControls || !browserStatus.textContent;
 }
 
+// Apple's DeviceHub chrome is the only exact frame for every Simulator model:
+// nine-slice artwork whose corner tile spans the bezel plus the display radius,
+// with buttons at their own artwork offsets. It is read from the local Xcode
+// and never bundled.
+function renderChrome() {
+    shell.textContent = "";
+    const rich = config.mode === "ios" && !!chrome && !config.bare;
+    phone.dataset.chrome = String(rich);
+    if (!chrome) return;
+    phone.style.setProperty("--mask", `url("${chrome.mask}")`);
+    const base = document.createElement("i");
+    base.className = "base";
+    shell.append(base);
+    for (const part of ["topLeft", "topRight", "bottomLeft", "bottomRight"]) {
+        const url = chrome.images?.[part];
+        if (!url) continue;
+        const image = document.createElement("img");
+        image.src = url;
+        image.className = "corner";
+        image.dataset.part = part;
+        image.alt = "";
+        shell.append(image);
+    }
+    for (const side of ["top", "bottom", "left", "right"]) {
+        const edge = document.createElement("i");
+        edge.className = `edge ${side}`;
+        shell.append(edge);
+    }
+    for (const button of chrome.buttons ?? []) {
+        if (!button.image) continue;
+        const image = document.createElement("img");
+        image.src = button.image;
+        image.className = "button";
+        image.dataset.side = button.side;
+        image.alt = "";
+        image.title = button.title;
+        image.entry = button;
+        shell.append(image);
+    }
+}
+
+async function loadChrome(deviceType) {
+    if (!deviceType || chromeDevice === deviceType) return;
+    chromeDevice = deviceType;
+    chrome = undefined;
+    renderChrome();
+    chromePromise = post({ action: "chrome", deviceType }).then(data => {
+        if (chromeDevice !== deviceType) return;
+        chrome = data.chrome ?? null;
+        renderChrome();
+        layout();
+    }).catch(() => {
+        if (chromeDevice === deviceType) chrome = null;
+    });
+    return chromePromise;
+}
+
 function layout() {
     const ios = config.mode === "ios";
     const landscape = !ios && config.landscape;
@@ -110,17 +171,38 @@ function layout() {
     phone.style.setProperty("--cutout-height", `${(sideways ? notch.width : notch?.height) ?? 0}px`);
     phone.style.setProperty("--cutout-radius", `${notch?.radius ?? 0}px`);
     phone.style.setProperty("--cutout-top", `${notch?.top ?? 0}px`);
+    const rich = ios && !!chrome && !config.bare;
+    phone.dataset.chrome = String(rich);
+    if (rich) {
+        const points = device?.points?.width || w / 3;
+        const unit = w / points;
+        const artwork = chrome.artwork || 97;
+        const scale = (chrome.bezel + (chrome.radius || 0)) * unit / artwork;
+        phone.style.setProperty("--bezel", `${chrome.bezel * unit}px`);
+        phone.style.setProperty("--tile", `${artwork * scale}px`);
+        for (const image of shell.querySelectorAll(".button")) {
+            const entry = image.entry;
+            image.style.width = `${entry.width * scale}px`;
+            image.style.height = `${entry.height * scale}px`;
+            image.style.top = `${entry.y * scale}px`;
+            if (entry.side === "left") image.style.left = `${-entry.x * scale}px`;
+            else image.style.right = `${-Math.abs(entry.x) * scale}px`;
+        }
+    }
     $("#skin").textContent = config.bare ? "Show frame" : "Hide frame";
     frame.alt = ios ? "Safari in the iOS Simulator" : "Emulated device preview";
     screen.setAttribute("aria-label", ios
-        ? "Safari in the iOS Simulator. Click to open the Simulator app."
+        ? "Safari in the iOS Simulator. Click to tap, use arrow keys to scroll."
         : "Emulated device preview. Click to tap, use arrow keys to scroll.");
     sync();
     fit();
 }
 
 function updateScreen(data) {
-    if (config.mode === "ios" && data.device) device = data.device;
+    if (config.mode === "ios" && data.device) {
+        loadChrome(data.device.deviceType);
+        device = data.device;
+    }
     if (config.mode !== "ios" || !Number.isFinite(data.width) || !Number.isFinite(data.height)
         || data.width <= 0 || data.height <= 0) return;
     if (actualSize?.[0] === data.width && actualSize?.[1] === data.height) return;
@@ -212,13 +294,25 @@ async function refresh(run, opened) {
     if (run !== id || refreshing) return;
     refreshing = true;
     try {
-        const data = await post({ action: "frame", id: run });
+        const streaming = config.mode === "ios" && !iosImages;
+        const data = await post({ action: "frame", id: run, ...(streaming ? { image: false } : {}) });
         if (id !== run) return;
         captureRetries = 0;
         if (data.device) device = data.device;
         updateScreen(data);
-        const src = `data:image/${data.safari ? "png" : "jpeg"};base64,${data.image}`;
-        if (frame.src !== src) frame.src = src;
+        if (data.safari && config.mode === "ios") {
+            // Live frames arrive as one multipart stream; reconnecting is only
+            // needed when the preview itself changes.
+            const src = `/ios-frames?id=${encodeURIComponent(run)}`;
+            if (frame.dataset.stream !== run) {
+                frame.dataset.stream = run;
+                frame.src = src;
+            }
+        } else if (data.image) {
+            const type = data.imageType ?? (data.safari ? "png" : "jpeg");
+            const src = `data:image/${type};base64,${data.image}`;
+            if (frame.src !== src) frame.src = src;
+        }
         frame.hidden = false;
         $("#idle").hidden = true;
         if (busy) lock(false);
@@ -231,7 +325,7 @@ async function refresh(run, opened) {
             device, metrics: data.safari ? undefined : format(data) });
         if (opened && opened.requestId !== undefined)
             report({ requestId: opened.requestId, result: opened.result });
-        schedule(run, data.safari ? 750 : 400);
+        schedule(run, data.safari ? 1000 : 400);
     } catch (error) {
         const capture = /capture screenshot/i.test(error.message);
         if (capture && ++captureRetries >= 3) {
@@ -254,12 +348,24 @@ function schedule(run, ms, opened) {
     }, ms);
 }
 
+frame.addEventListener("error", () => {
+    if (!frame.dataset.stream) return;
+    // The live stream can be unavailable (an older server, a proxy); fall back
+    // to one image per refresh instead of showing a broken frame.
+    delete frame.dataset.stream;
+    iosImages = true;
+    frame.hidden = true;
+    if (id) schedule(id, 0);
+});
+
 document.addEventListener("visibilitychange", () => {
     if (!document.hidden && id) schedule(id, 0);
 });
 
 function resetRun() {
     id = undefined;
+    iosImages = false;
+    delete frame.dataset.stream;
     captureRetries = 0;
     scroll = 0;
     frame.hidden = true;
@@ -698,9 +804,28 @@ async function cancelBrowserSetup() {
 }
 
 async function move(delta) {
-    if (!id || config.mode === "ios") return;
+    if (!id) return;
     scroll += delta;
     if (scrolling) return;
+    // The Simulator scrolls by dragging, so small wheel steps are batched
+    // into one gesture instead of one drag per event.
+    if (config.mode === "ios") {
+        if (Math.abs(scroll) < 40) return;
+        scrolling = true;
+        const run = id;
+        try {
+            while (id === run && Math.abs(scroll) >= 40) {
+                const dy = Math.trunc(scroll / 40) * 40;
+                scroll -= dy;
+                await post({ action: "scroll", id, dy });
+            }
+        } catch (error) {
+            if (id === run) fail(error);
+        } finally {
+            scrolling = false;
+        }
+        return;
+    }
     scrolling = true;
     const run = id;
     try {
@@ -722,7 +847,7 @@ screen.addEventListener("wheel", event => {
     move(event.deltaY * screen.clientHeight / screen.getBoundingClientRect().height);
 }, { passive: false });
 screen.addEventListener("keydown", event => {
-    if (!id || config.mode === "ios" || event.isComposing) return;
+    if (!id || event.isComposing) return;
     if (event.metaKey || event.ctrlKey) {
         if (event.key !== "a") return;
         event.preventDefault();
@@ -738,13 +863,18 @@ screen.addEventListener("keydown", event => {
     }
 });
 screen.addEventListener("paste", event => {
-    if (!id || config.mode === "ios") return;
+    if (!id) return;
     event.preventDefault();
     command("text", { text: event.clipboardData.getData("text/plain") });
 });
 screen.addEventListener("click", event => {
     if (!id) return;
-    if (config.mode === "ios") return command("show");
+    if (config.mode === "ios") {
+        const rect = screen.getBoundingClientRect();
+        const x = (event.clientX - rect.left) * screen.clientWidth / rect.width;
+        const y = (event.clientY - rect.top) * screen.clientHeight / rect.height;
+        return command("tap", { x: Math.round(x), y: Math.round(y) });
+    }
     screen.focus();
     const rect = screen.getBoundingClientRect();
     const x = (event.clientX - rect.left) * screen.clientWidth / rect.width;
@@ -800,7 +930,6 @@ if (standalone) {
     $("#cancel-browser-install").onclick = cancelBrowserSetup;
     $("#rotate").onclick = () => apply({ landscape: !config.landscape }, !!config.url);
     $("#skin").onclick = () => apply({ bare: !config.bare }, false);
-    $("#show").onclick = () => command("show");
     report({});
     loadBrowserStatus().catch(() => {});
 } else {

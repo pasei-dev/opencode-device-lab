@@ -27,12 +27,12 @@
     <button type="button" id="skin">Hide frame</button>
     <select id="cpu" aria-label="CPU slowdown"><option value="1">CPU 1×</option><option value="4">CPU 4×</option><option value="6">CPU 6×</option></select>
     <select id="network" aria-label="Network"><option value="native">Full speed</option><option value="4g">4G · 100 ms</option></select>
-    <button type="button" id="show" hidden>Show in Simulator</button>
     <span id="simulator-status" role="status" hidden></span>
     <span id="browser-status" role="status" hidden></span>
   </form>
   <main>
     <div id="phone" data-device="mini" data-notch="none" data-cutout-side="top">
+      <div id="shell" aria-hidden="true"></div>
       <div class="hardware" aria-hidden="true">
         <i class="mute"></i><i class="volume"></i><i class="power"></i>
         <i class="camera"></i><i class="home"></i>

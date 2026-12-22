@@ -43,7 +43,8 @@ export async function openSafari(url, options) {
         });
     }
     return {
-        close: closeFirstPreview, frame: async () => rotatedFrame(), width: 375, height: 812,
+        close: closeFirstPreview, frame: async () => rotatedFrame(), screenshot: async () => rotatedFrame(),
+        width: 375, height: 812,
         device: {
             udid: "582059AB-1CEA-416A-957B-61D1FD521D15",
             name: "Device Lab — iPhone 13 mini",

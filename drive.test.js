@@ -272,12 +272,13 @@ test("rejects bad URLs, settings and actions before spawning", { timeout: 90000 
         assert.match(run.stderr.trim(), item.message, label);
     }
 
-    // Safari input and benchmarks never travel to iOS mode, and the refusal must
-    // happen before a companion is even spawned.
+    // Navigation, benchmarks and throttling never travel to iOS mode, and the
+    // refusal must happen before a companion is even spawned. Taps, typing and
+    // scrolling do, because the pane now drives the Simulator itself.
     for (const [action, message] of [
-        [{ tap: { x: 10, y: 10 } }, /Safari input happens in Apple Simulator/],
-        [{ key: { key: "Enter" } }, /Safari input happens in Apple Simulator/],
-        [{ benchmark: {} }, /benchmarks or throttling need Device emulation/],
+        [{ back: {} }, /so back needs --mode emulate/],
+        [{ reload: {} }, /so reload needs --mode emulate/],
+        [{ benchmark: {} }, /Benchmarks and throttling need Device emulation/],
     ]) {
         const run = await drive([target, "--mode", "ios", "--action", JSON.stringify(action)]);
         assert.notEqual(run.code, 0, JSON.stringify(action));

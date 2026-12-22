@@ -35,6 +35,18 @@ function abortError(signal) {
     return signal.reason instanceof Error ? signal.reason : Error("Simulator app launch cancelled.");
 }
 
+export async function developerDirectory({ env = process.env, run = execute, signal } = {}) {
+    let directory = env.DEVICE_LAB_DEVELOPER_DIR;
+    if (!directory) {
+        try {
+            directory = (await run("/usr/bin/xcode-select", ["-p"], { env, signal })).trim();
+        } catch {
+            directory = "";
+        }
+    }
+    return directory || defaultDeveloperDir;
+}
+
 export async function simulatorAppCandidates({
     env = process.env,
     listDir = readdir,
@@ -57,15 +69,7 @@ export async function simulatorAppCandidates({
 
     if (env.DEVICE_LAB_SIMULATOR_APP) await add(env.DEVICE_LAB_SIMULATOR_APP);
 
-    let developerDir = env.DEVICE_LAB_DEVELOPER_DIR;
-    if (!developerDir) {
-        try {
-            developerDir = (await run("/usr/bin/xcode-select", ["-p"], { env, signal })).trim();
-        } catch {
-            developerDir = "";
-        }
-    }
-    developerDir ||= defaultDeveloperDir;
+    const developerDir = await developerDirectory({ env, run, signal });
     await add(join(developerDir, "Applications", "Simulator.app"), simulatorBundle);
     await add(join(developerDir, "..", "Applications", "Simulator.app"), simulatorBundle);
     await add(join(developerDir, "..", "Applications", "DeviceHub.app"), deviceHubBundle);

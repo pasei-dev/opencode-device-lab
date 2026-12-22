@@ -6,8 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { waitForSafariLoad } from "./wir.js";
 import { resolveSimulator } from "./simulator.js";
-import { showSimulator } from "./simulator-app.js";
+import { developerDirectory, showSimulator } from "./simulator-app.js";
 import { pngDimensions } from "./png.js";
+import { frameScale, startFrames } from "./frames.js";
+import { sendDrag, sendKey, sendTap, sendText } from "./input.js";
 
 const maximum = 32 * 1024 * 1024;
 let active = false;
@@ -71,6 +73,26 @@ async function acquire() {
     };
 }
 
+// The stream delivers as soon as the display changes; a screen that has not
+// changed since boot still gets one frame, so this only waits out startup.
+function firstFrame(stream, signal, timeout = 4000) {
+    if (!stream) return Promise.resolve(undefined);
+    const current = stream.latest();
+    if (current) return Promise.resolve(current);
+    return new Promise(resolve => {
+        const finish = frame => {
+            clearTimeout(timer);
+            unsubscribe();
+            signal?.removeEventListener("abort", abort);
+            resolve(frame);
+        };
+        const abort = () => finish(undefined);
+        const timer = setTimeout(() => finish(undefined), timeout);
+        const unsubscribe = stream.subscribe(finish);
+        signal?.addEventListener("abort", abort, { once: true });
+    });
+}
+
 export function leaseSimulator() {
     return acquire();
 }
@@ -91,14 +113,17 @@ export async function openSafari(url, { udid: selected } = {}) {
     let release;
     let udid;
     let device;
+    let developer;
     let width;
     let height;
     let closed = false;
     let closePromise;
+    let stream;
     const stop = () => {
         if (closePromise) return closePromise;
         closePromise = (async () => {
             closed = true;
+            stream?.stop();
             try {
                 await release?.();
             } finally {
@@ -108,11 +133,13 @@ export async function openSafari(url, { udid: selected } = {}) {
         })();
         return closePromise;
     };
-    const capture = async () => {
+    // A full-resolution Simulator capture costs about a second, so the live
+    // frame is JPEG and the saved screenshot stays lossless PNG.
+    const capture = async (type = "jpeg") => {
         const directory = await mkdtemp(join(tmpdir(), "device-lab-ios-"));
-        const file = join(directory, "frame.png");
+        const file = join(directory, `frame.${type}`);
         try {
-            await simctl(["io", udid, "screenshot", "--type=png", "--display", "internal", file], { timeout: 30000, signal });
+            await simctl(["io", udid, "screenshot", `--type=${type}`, "--display", "internal", file], { timeout: 30000, signal });
             return await readFile(file);
         } finally {
             await rm(directory, { recursive: true, force: true });
@@ -120,6 +147,7 @@ export async function openSafari(url, { udid: selected } = {}) {
     };
     try {
         release = await acquire();
+        developer = await developerDirectory({ signal }).catch(() => undefined);
         device = await resolveSimulator({ udid: selected });
         udid = device.udid;
         if (device.state !== "Booted") {
@@ -141,8 +169,10 @@ export async function openSafari(url, { udid: selected } = {}) {
             // The attached tab performs the measured navigation; do not request the target twice on a cold start.
             navigate: navigateSignal => simctl(["launch", udid, "com.apple.mobilesafari"], { timeout: 30000, signal: navigateSignal }),
         });
-        const image = await capture();
-        ({ width, height } = pngDimensions(image));
+        stream = await startFrames({ udid, signal, ...(developer ? { developer } : {}) }).catch(() => undefined);
+        const first = await firstFrame(stream, signal);
+        if (first) ({ width, height } = { width: Math.round(first.width / frameScale), height: Math.round(first.height / frameScale) });
+        else ({ width, height } = pngDimensions(await capture()));
     } catch (error) {
         await stop().catch(() => {});
         throw error;
@@ -150,12 +180,35 @@ export async function openSafari(url, { udid: selected } = {}) {
     return {
         frame: async () => {
             if (closed) throw Error("Simulator session is closed.");
-            return capture();
+            const live = stream?.latest();
+            if (live) return live.image;
+            return capture("jpeg");
+        },
+        screenshot: async () => {
+            if (closed) throw Error("Simulator session is closed.");
+            return capture("png");
+        },
+        tap: async ({ x, y }) => {
+            if (closed) throw Error("Simulator session is closed.");
+            return sendTap({ udid, x, y, width, height, developer, signal });
+        },
+        text: async ({ text }) => {
+            if (closed) throw Error("Simulator session is closed.");
+            return sendText({ udid, text, developer, signal });
+        },
+        key: async ({ key }) => {
+            if (closed) throw Error("Simulator session is closed.");
+            return sendKey({ udid, key, developer, signal });
+        },
+        drag: async ({ from, to, steps, ms }) => {
+            if (closed) throw Error("Simulator session is closed.");
+            return sendDrag({ udid, from, to, width, height, steps, ms, developer, signal });
         },
         show: async () => {
             if (closed) throw Error("Simulator session is closed.");
             await showSimulator(udid, { signal });
         },
+        frames: () => (closed ? undefined : stream),
         close: stop,
         width,
         height,

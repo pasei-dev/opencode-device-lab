@@ -1116,7 +1116,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 text: `Real Safari · ${selected.name.replace(/^Device Lab — /, "")} · ${selected.runtimeName}${kind && kind !== "none" ? ` · ${notchName(kind)}` : ""}`,
                 help: state.device?.safeArea
                     ? `The cutout covers the top ${Math.round(state.device.safeArea.top)} pixels of the ${state.device.width}×${state.device.height} screenshot. Tap the preview to use the Simulator app.`
-                    : "This panel mirrors Safari live. Tap the preview to type or use gestures in the Simulator app.",
+                    : "Safari runs live in this pane. Click to tap, type to fill a field, and scroll to swipe.",
             };
         }
         const preset = devices.find(item => item.value === config.device) ?? devices[0];
@@ -1233,12 +1233,6 @@ module.exports = plugin.defineWindow((ctx) => {
         ];
         const device = ios ? simulatorPicker(state, view, settingLocked) : select("device");
         const extra = ios ? [
-            ui.button({
-                key: "device-lab-open-simulator", text: "Show in Simulator", icon: "window-cursor",
-                size: "small", variant: "ghost", disabled: locked || !state.live,
-                help: "Open Apple's Simulator app to type or use gestures. This panel already mirrors the same Safari.",
-                onPress: view.Handler(() => command("show")),
-            }),
             ...(state.installing ? [ui.button({
                 key: "device-lab-cancel-ios", text: "Cancel setup", size: "small", variant: "ghost",
                 disabled: state.installCancelling,

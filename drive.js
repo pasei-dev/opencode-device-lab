@@ -14,7 +14,7 @@ const downloads = resolve(process.env.DEVICE_LAB_DOWNLOADS || join(homedir(), "D
 const actions = ["frame", "tap", "text", "key", "scroll", "back", "forward", "reload", "wait", "benchmark", "screenshot", "show"];
 const empty = new Set(["frame", "back", "forward", "reload", "benchmark", "screenshot", "show"]);
 // Safari in Apple Simulator has no input bridge, so only these travel to iOS mode.
-const safari = new Set(["frame", "wait", "screenshot", "show"]);
+const safari = new Set(["frame", "wait", "screenshot", "show", "tap", "text", "key", "scroll"]);
 const navigating = new Set(["tap", "text", "key", "scroll", "back", "forward", "reload"]);
 const pause = ms => new Promise(done => setTimeout(done, ms));
 
@@ -164,7 +164,7 @@ function action(text, viewport, mode) {
     if (!actions.includes(name)) throw invalid(`Unknown action "${name}". Use ${actions.join(", ")}.`);
     const shape = shapeOf(name, fields, viewport);
     if (mode === "ios" && !safari.has(name))
-        throw invalid(`iOS mode runs only frame, wait, screenshot and show, so ${name} needs --mode emulate. Safari input happens in Apple Simulator; benchmarks or throttling need Device emulation.`);
+        throw invalid(`iOS mode runs frame, tap, text, key, scroll, wait, screenshot and show, so ${name} needs --mode emulate. Benchmarks and throttling need Device emulation.`);
     if (mode === "emulate" && name === "show") throw invalid("show opens Apple Simulator. Use --mode ios.");
     return { name, fields: shape };
 }

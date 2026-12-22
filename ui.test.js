@@ -127,8 +127,8 @@ test("standalone controls separate emulation from the optional Apple Simulator",
     await page.waitForFunction(udid => document.querySelector("#simulator").value === udid, installed.udid);
     for (const selector of ["#device", "#cpu", "#network", "#rotate"])
         assert.ok(await page.locator(selector).isDisabled(), `${selector} should be emulation-only`);
-    for (const selector of ["#simulator", "#show"])
-        assert.ok(await page.locator(selector).isVisible(), `${selector} should be visible in standalone iOS mode`);
+    assert.ok(await page.locator("#simulator").isVisible(), "#simulator should be visible in standalone iOS mode");
+    assert.equal(await page.locator("#show").count(), 0, "the external Simulator button is gone; the pane is the Simulator");
     assert.ok(await page.locator("#create-simulator").isHidden(), "installed Simulators already have a picker");
     assert.ok(await page.locator("#create-simulator-dialog").isHidden(), "the create dialog starts closed");
     assert.equal(await page.locator("#phone").getAttribute("data-device"), "ios");

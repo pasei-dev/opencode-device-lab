@@ -8,9 +8,10 @@ import { chromium, devices } from "playwright";
 import { observe } from "./observe.js";
 import { cancelSafari } from "./ios.js";
 import { describeEmulation, describeSimulator } from "./devices.js";
-import { pngDimensions } from "./png.js";
+import { imageDimensions, pngDimensions } from "./png.js";
 import { selectSimulator, simulatorInventory } from "./simulator.js";
 import { cancelSimulatorInstall, simulatorInstall, startSimulatorInstall, stopSimulatorInstalls } from "./jobs.js";
+import { chromeAsset, chromeManifest } from "./chrome.js";
 import {
     browserInstall,
     browserStatus,
@@ -156,6 +157,11 @@ async function handle(input) {
     if (input.action === "browserInstall") return browserInstall(input.id);
     if (input.action === "cancelBrowserInstall") return cancelBrowserInstall(input.id);
     if (input.action === "simulators") return simulatorInventory();
+    if (input.action === "chrome") {
+        if (typeof input.deviceType !== "string" || !input.deviceType.trim() || input.deviceType.length > 200)
+            throw Error("Invalid Simulator device type.");
+        return { chrome: await chromeManifest(input.deviceType) };
+    }
     if (input.action === "installSimulator") {
         if (typeof input.deviceType !== "string") throw Error("Choose a Simulator model.");
         if (input.download !== undefined && typeof input.download !== "boolean")
@@ -186,7 +192,7 @@ async function handle(input) {
     const { page, session, safari } = active;
     active.lastSeen = Date.now();
     if (input.action === "screenshot") {
-        const png = safari ? await safari.frame() : await page.screenshot({ type: "png" });
+        const png = safari ? await safari.screenshot() : await page.screenshot({ type: "png" });
         const base = `Device Lab ${active.config.mode === "ios" ? "ios-simulator" : active.config.device} ${Date.now()}.png`;
         const name = await saveScreenshot(base, png);
         return {
@@ -200,11 +206,46 @@ async function handle(input) {
             await safari.show();
             return {};
         }
+        if (input.action === "tap") {
+            const { x, y } = input;
+            if (!Number.isFinite(x) || !Number.isFinite(y)) throw Error("Tap coordinates must be numbers.");
+            if (x < 0 || y < 0 || x > active.viewport.width || y > active.viewport.height)
+                throw Error("Tap coordinates are outside the Simulator screen.");
+            await safari.tap({ x, y });
+            return { input: "tap", x, y };
+        }
+        if (input.action === "scroll") {
+            const dy = Number(input.dy);
+            if (!Number.isFinite(dy) || dy === 0) throw Error("Scroll distance must be a number.");
+            const distance = Math.max(-600, Math.min(600, dy * 2));
+            const middle = active.viewport.width / 2;
+            const centre = active.viewport.height / 2;
+            await safari.drag({
+                from: { x: middle, y: centre + distance / 2 },
+                to: { x: middle, y: centre - distance / 2 },
+            });
+            return { input: "scroll", dy };
+        }
+        if (input.action === "text") {
+            if (typeof input.text !== "string" || !input.text.length || input.text.length > 120)
+                throw Error("Type between 1 and 120 characters.");
+            await safari.text({ text: input.text });
+            return { input: "text", length: input.text.length };
+        }
+        if (input.action === "key") {
+            if (typeof input.key !== "string") throw Error("Choose a key.");
+            await safari.key({ key: input.key });
+            return { input: "key", key: input.key };
+        }
         if (input.action !== "frame")
-            throw Error("Use Apple Simulator for Safari input. Benchmarks and throttling require Device emulation.");
+            throw Error("Use Device emulation for navigation, benchmarks and throttling. The Simulator accepts taps, typing, keys and scrolling.");
         const image = input.image === false ? null : await safari.frame();
+        let imageSize;
         if (image) {
-            active.viewport = pngDimensions(image);
+            // Streamed frames are scaled down for the pane; the descriptor keeps
+            // the Simulator's native pixel size, so report both sizes.
+            imageSize = imageDimensions(image);
+            if (!safari.frames?.()) active.viewport = imageSize;
             active.device = describeSimulator({
                 deviceType: safari.device?.deviceTypeIdentifier ?? "",
                 name: safari.device?.name?.replace(/^Device Lab — /, "") ?? "",
@@ -213,7 +254,10 @@ async function handle(input) {
             });
         }
         return {
-            ...(image ? { image: image.toString("base64") } : {}), safari: true,
+            ...(image ? {
+                image: image.toString("base64"), imageType: "jpeg",
+                imageWidth: imageSize.width, imageHeight: imageSize.height,
+            } : {}), safari: true,
             width: active.viewport.width, height: active.viewport.height,
             url: active.config.url, generation: active.generation, mode: "ios",
             device: active.device,
@@ -301,9 +345,116 @@ async function capture(page, session, includeImage = true) {    const image = in
     };
 }
 
+const chromeAssets = new Map();
+const chromePNGs = new Map();
+
+async function findChromeAsset(bundle, name) {
+    const key = `${bundle}/${name}`;
+    const cached = chromeAssets.get(key);
+    if (cached) return cached;
+    const operation = chromeAsset(bundle, name);
+    chromeAssets.set(key, operation);
+    try {
+        const asset = await operation;
+        if (!asset) chromeAssets.delete(key);
+        return asset;
+    } catch (error) {
+        chromeAssets.delete(key);
+        throw error;
+    }
+}
+
+async function renderChrome(asset, key, width) {
+    const cached = chromePNGs.get(key);
+    if (cached) return cached;
+    const operation = Promise.resolve().then(() => asset.rasterize(width));
+    chromePNGs.set(key, operation);
+    try {
+        const png = await operation;
+        chromePNGs.set(key, png);
+        return png;
+    } catch (error) {
+        chromePNGs.delete(key);
+        throw error;
+    }
+}
+
+async function serveChrome(req, res) {
+    let url;
+    try {
+        url = new URL(req.url, `http://${host}`);
+    } catch {
+        return res.writeHead(404).end();
+    }
+    const match = /^\/chrome\/([^/]+)\/([^/]+)\.png$/.exec(url.pathname);
+    if (!match) return res.writeHead(404).end();
+    let bundle;
+    let name;
+    try {
+        bundle = decodeURIComponent(match[1]);
+        name = decodeURIComponent(match[2]);
+    } catch {
+        return res.writeHead(404).end();
+    }
+    let asset;
+    try {
+        asset = await findChromeAsset(bundle, name);
+    } catch {
+        return res.writeHead(404).end();
+    }
+    if (!asset) return res.writeHead(404).end();
+    const parameter = url.searchParams.get("w");
+    const requested = parameter === null || !parameter.trim() ? NaN : Number(parameter);
+    const width = Math.max(16, Math.min(4096, Math.round(
+        Number.isFinite(requested) ? requested : asset.manifest.artwork * 3,
+    )));
+    let png;
+    try {
+        png = await renderChrome(asset, `${bundle}/${name}/${width}`, width);
+    } catch {
+        return res.writeHead(404).end();
+    }
+    res.writeHead(200, {
+        "Content-Type": "image/png",
+        "Cache-Control": "public, max-age=86400",
+    });
+    return res.end(png);
+}
+
+// The Simulator display streams as one multipart response so the pane can
+// render every change without a request per frame.
+function streamFrames(req, res) {
+    const id = new URL(req.url, `http://${host}`).searchParams.get("id");
+    const active = [...previews.values()].find(item => item.id === id);
+    const stream = active?.safari?.frames?.();
+    if (!stream) return res.writeHead(404).end();
+    active.lastSeen = Date.now();
+    res.writeHead(200, {
+        "Content-Type": "multipart/x-mixed-replace; boundary=frame",
+        "Cache-Control": "no-store",
+        Connection: "keep-alive",
+    });
+    const send = frame => {
+        if (res.writableEnded) return;
+        active.lastSeen = Date.now();
+        res.write(`--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.image.length}\r\n\r\n`);
+        res.write(frame.image);
+        res.write("\r\n");
+    };
+    const unsubscribe = stream.subscribe(send);
+    const current = stream.latest();
+    if (current) send(current);
+    const finish = () => {
+        unsubscribe();
+        if (!res.writableEnded) res.end();
+    };
+    req.on("close", finish);
+    res.on("close", finish);
+}
+
 const server = createServer(async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
-    res.setHeader("Content-Security-Policy", "default-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'");
+    res.setHeader("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'");
     res.setHeader("X-Content-Type-Options", "nosniff");
     try {
         if (req.headers.host !== host) return res.writeHead(403).end();
@@ -312,6 +463,10 @@ const server = createServer(async (req, res) => {
             res.setHeader("Content-Type", asset[1] + "; charset=utf-8");
             return res.end(await readFile(new URL(asset[0], import.meta.url)));
         }
+        if (req.method === "GET" && req.url.startsWith("/ios-frames?"))
+            return streamFrames(req, res);
+        if (req.method === "GET" && req.url.startsWith("/chrome/"))
+            return serveChrome(req, res);
         if (req.method !== "POST" || req.url !== "/api" || req.headers.origin !== `http://${host}`
             || req.headers["content-type"]?.split(";")[0] !== "application/json")
             return res.writeHead(403).end();
