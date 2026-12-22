@@ -14,6 +14,9 @@ let lastReport;
 let scroll = 0;
 let scrolling = false;
 let actualSize;
+let device;
+let refreshTimer;
+let refreshing = false;
 let inventory = { configured: null, devices: [], deviceTypes: [] };
 let inventoryBusy = false;
 let inventoryGeneration = 0;
@@ -71,14 +74,12 @@ function sync() {
     for (const control of form.elements) control.disabled = locked;
     for (const key of ["device", "cpu", "network", "rotate"]) $("#" + key).disabled = locked || ios;
     $("#show").hidden = !ios;
-    $("#skin").hidden = ios;
     const simulatorControls = standalone && ios;
-    for (const selector of ["#simulator", "#simulator-model", "#setup-simulator"])
-        $(selector).hidden = !simulatorControls;
+    $("#simulator").hidden = !simulatorControls || !inventory.devices.length;
+    $("#create-simulator").hidden = !simulatorControls || inventory.devices.length > 0;
     $("#simulator").value = config.simulator || "";
-    $("#simulator").disabled = locked || inventoryBusy || !inventory.devices.length;
-    $("#simulator-model").disabled = locked || inventoryBusy || !inventory.deviceTypes.length;
-    $("#setup-simulator").disabled = locked || inventoryBusy || !inventory.deviceTypes.length;
+    $("#simulator").disabled = locked || inventoryBusy;
+    $("#create-simulator").disabled = locked || inventoryBusy;
     $("#cancel-simulator-install").hidden = !simulatorControls || !setupBusy;
     $("#cancel-simulator-install").disabled = busy || selectingSimulator || browserSetupBusy || setupCancelling;
     const status = $("#simulator-status");
@@ -96,21 +97,30 @@ function layout() {
     const ios = config.mode === "ios";
     const landscape = !ios && config.landscape;
     const [w, h] = ios ? (actualSize ?? [375, 812]) : devices[config.device];
+    const notch = ios ? device?.notch : undefined;
+    const sideways = notch?.side === "left";
     phone.dataset.device = ios ? "ios" : config.device;
+    phone.dataset.notch = ios ? (notch?.kind ?? "none") : "none";
+    phone.dataset.cutoutSide = notch?.side ?? "top";
     phone.classList.toggle("landscape", landscape);
-    phone.classList.toggle("bare", ios || config.bare);
+    phone.classList.toggle("bare", !!config.bare);
     phone.style.setProperty("--width", `${landscape ? h : w}px`);
     phone.style.setProperty("--height", `${landscape ? w : h}px`);
+    phone.style.setProperty("--cutout-width", `${(sideways ? notch.height : notch?.width) ?? 0}px`);
+    phone.style.setProperty("--cutout-height", `${(sideways ? notch.width : notch?.height) ?? 0}px`);
+    phone.style.setProperty("--cutout-radius", `${notch?.radius ?? 0}px`);
+    phone.style.setProperty("--cutout-top", `${notch?.top ?? 0}px`);
     $("#skin").textContent = config.bare ? "Show frame" : "Hide frame";
-    frame.alt = ios ? "Safari in Apple Simulator" : "Emulated device preview";
+    frame.alt = ios ? "Safari in the iOS Simulator" : "Emulated device preview";
     screen.setAttribute("aria-label", ios
-        ? "Apple Simulator preview. Click to open Simulator."
+        ? "Safari in the iOS Simulator. Click to open the Simulator app."
         : "Emulated device preview. Click to tap, use arrow keys to scroll.");
     sync();
     fit();
 }
 
-function updateActualSize(data) {
+function updateScreen(data) {
+    if (config.mode === "ios" && data.device) device = data.device;
     if (config.mode !== "ios" || !Number.isFinite(data.width) || !Number.isFinite(data.height)
         || data.width <= 0 || data.height <= 0) return;
     if (actualSize?.[0] === data.width && actualSize?.[1] === data.height) return;
@@ -199,12 +209,14 @@ function command(action, fields = {}, requestId) {
     inputQueue = inputQueue.then(request);
 }
 async function refresh(run, opened) {
-    if (run !== id) return;
+    if (run !== id || refreshing) return;
+    refreshing = true;
     try {
         const data = await post({ action: "frame", id: run });
         if (id !== run) return;
         captureRetries = 0;
-        updateActualSize(data);
+        if (data.device) device = data.device;
+        updateScreen(data);
         const src = `data:image/${data.safari ? "png" : "jpeg"};base64,${data.image}`;
         if (frame.src !== src) frame.src = src;
         frame.hidden = false;
@@ -216,10 +228,10 @@ async function refresh(run, opened) {
         }
         generation = data.generation;
         report({ busy: false, generation, url: data.url, back: data.back, forward: data.forward,
-            metrics: data.safari ? undefined : format(data) });
+            device, metrics: data.safari ? undefined : format(data) });
         if (opened && opened.requestId !== undefined)
             report({ requestId: opened.requestId, result: opened.result });
-        setTimeout(() => refresh(run), data.safari ? 750 : 400);
+        schedule(run, data.safari ? 750 : 400);
     } catch (error) {
         const capture = /capture screenshot/i.test(error.message);
         if (capture && ++captureRetries >= 3) {
@@ -227,10 +239,24 @@ async function refresh(run, opened) {
             return;
         }
         if (navigating || capture || /context was destroyed|navigation|navigating/i.test(error.message))
-            return setTimeout(() => refresh(run, opened), 400);
+            return schedule(run, 400, opened);
         if (run === id) fail(error, opened?.requestId);
+    } finally {
+        refreshing = false;
     }
 }
+
+function schedule(run, ms, opened) {
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+        if (document.hidden) return;
+        refresh(run, opened);
+    }, ms);
+}
+
+document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && id) schedule(id, 0);
+});
 
 function resetRun() {
     id = undefined;
@@ -272,7 +298,14 @@ async function apply(next, run, requestId) {
     const changedMode = next.mode && next.mode !== config.mode;
     const changedSimulator = next.simulator !== undefined && next.simulator !== config.simulator;
     if (next.mode === "ios") next = { ...next, cpu: 1, network: "native", landscape: false };
-    if (changedMode || changedSimulator) actualSize = undefined;
+    if (changedMode || changedSimulator) {
+        actualSize = undefined;
+        device = undefined;
+        if (!run) {
+            resetRun();
+            $("#hint").textContent = config.mode === "ios" ? "Choose an installed Simulator." : "";
+        }
+    }
     config = { ...config, ...next };
     layout();
     if (!run || !config.url.trim()) return;
@@ -289,7 +322,7 @@ async function apply(next, run, requestId) {
         if (standalone && config.mode === "emulate") {
             if (browserInstalled === null) await loadBrowserStatus();
             if (browserInstalled === false) {
-                const error = Error("Chromium setup is required for Device emulation. Choose Set up Chromium. Apple Simulator needs no Chromium download.");
+                const error = Error("Chromium setup is required for Device emulation. Choose Set up Chromium. The iOS Simulator needs no Chromium download.");
                 error.code = "browser-missing";
                 throw error;
             }
@@ -297,9 +330,11 @@ async function apply(next, run, requestId) {
         const result = await post({ ...config, url, panel, action: "run" });
         id = result.id;
         browserRunPending = false;
-        updateActualSize(result);
+        if (result.device) device = result.device;
+        updateScreen(result);
         refresh(id, { requestId, result: {
             id: result.id, width: result.width, height: result.height, mode: result.mode,
+            ...(result.device ? { device: result.device } : {}),
         } });
     } catch (error) {
         const missing = standalone && config.mode === "emulate" && error.code === "browser-missing";
@@ -314,15 +349,21 @@ async function apply(next, run, requestId) {
 
 function renderInventory() {
     const installed = $("#simulator");
-    installed.replaceChildren(new Option("Choose installed Simulator", ""));
-    for (const device of inventory.devices)
-        installed.add(new Option(`${device.name} · ${device.runtimeName}`, device.udid));
-    const models = $("#simulator-model");
-    const selected = models.value;
-    models.replaceChildren(new Option("Choose Simulator model", ""));
-    for (const type of inventory.deviceTypes) models.add(new Option(type.name, type.identifier));
-    models.value = inventory.deviceTypes.some(type => type.identifier === selected) ? selected : "";
+    installed.replaceChildren();
+    if (inventory.devices.length) {
+        installed.add(new Option("Choose Simulator", ""));
+        for (const device of inventory.devices)
+            installed.add(new Option(simulatorLabel(device), device.udid));
+        installed.add(new Option("Create Simulator…", "__create"));
+    }
+    installed.value = config.simulator || "";
     sync();
+}
+
+function simulatorLabel(device) {
+    const name = device.name.startsWith("Device Lab — ")
+        ? `${device.name.slice("Device Lab — ".length)} (Device Lab)` : device.name;
+    return `${name} · ${device.runtimeName}`;
 }
 
 async function loadInventory() {
@@ -337,11 +378,12 @@ async function loadInventory() {
         const selected = inventory.devices.find(device => device.udid === config.simulator)
             || inventory.devices.find(device => device.udid === inventory.configured);
         config.simulator = selected?.udid;
+        device = undefined;
         actualSize = undefined;
         renderInventory();
         simulatorStatus(selected ? `${selected.name} selected.` : inventory.devices.length
-            ? "Choose an installed Simulator or Set up iOS."
-            : "No installed Simulator. Choose a model and Set up iOS.");
+            ? "Choose an installed Simulator."
+            : "No Simulator installed yet. Create one to use real Safari.");
         return !!selected;
     } finally {
         if (generation === inventoryGeneration) {
@@ -359,12 +401,13 @@ function simulatorError(error) {
 }
 
 async function chooseSimulator(udid) {
+    if (udid === "__create") return openCreateDialog();
     if (!udid) {
         config.simulator = undefined;
         actualSize = undefined;
         resetRun();
         layout();
-        $("#hint").textContent = "Choose an installed Simulator or Set up iOS.";
+        $("#hint").textContent = "Choose an installed Simulator.";
         simulatorStatus($("#hint").textContent);
         report({});
         return;
@@ -373,13 +416,14 @@ async function chooseSimulator(udid) {
     simulatorStatus("Selecting Simulator…");
     sync();
     try {
-        const device = await post({ action: "selectSimulator", udid });
-        config.simulator = device.udid;
-        inventory.configured = device.udid;
-        if (!inventory.devices.some(item => item.udid === device.udid)) inventory.devices.push(device);
+        const selected = await post({ action: "selectSimulator", udid });
+        config.simulator = selected.udid;
+        inventory.configured = selected.udid;
+        if (!inventory.devices.some(item => item.udid === selected.udid)) inventory.devices.push(selected);
         actualSize = undefined;
+        device = undefined;
         renderInventory();
-        simulatorStatus(`${device.name} selected.`);
+        simulatorStatus(`${selected.name} selected.`);
         $("#hint").textContent = "";
         report({});
         if (config.url.trim()) await apply({}, true);
@@ -416,13 +460,32 @@ async function finishLateSimulatorCancellation(job) {
     sync();
 }
 
-async function setupSimulator() {
+function openCreateDialog() {
+    if (!inventory.deviceTypes.length) return simulatorError(Error("No Simulator models are available."));
+    const installed = new Set(inventory.devices
+        .filter(device => device.name.startsWith("Device Lab — "))
+        .map(device => device.deviceTypeIdentifier));
+    const picker = $("#simulator-model");
+    picker.replaceChildren();
+    for (const type of inventory.deviceTypes)
+        picker.add(new Option(`${type.name}${installed.has(type.identifier) ? " · already set up" : ""}`, type.identifier));
+    const dialog = $("#create-simulator-dialog");
+    $("#simulator").value = config.simulator || "";
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.setAttribute("open", "");
+}
+
+async function setupSimulator(deviceType) {
     if (setupBusy) return;
-    const models = $("#simulator-model");
-    const deviceType = models.value;
     if (!deviceType) return simulatorError(Error("Choose a Simulator model."));
-    const name = models.selectedOptions[0].textContent;
-    if (!window.confirm(`Set up ${name} in Apple Simulator? If a compatible runtime is missing, Apple may download a large iOS runtime. This can use significant network data and disk space.`)) return;
+    const models = $("#simulator-model");
+    const name = models.selectedOptions[0]?.textContent ?? "Simulator";
+    const existing = inventory.devices.some(device => device.name.startsWith("Device Lab — ")
+        && device.deviceTypeIdentifier === deviceType);
+    const prompt = existing
+        ? `Use the existing ${name.replace(" · already set up", "")} Simulator?`
+        : `Create ${name}? If a compatible runtime is missing, Apple may download a large iOS runtime. This can use significant network data and disk space.`;
+    if (!window.confirm(prompt)) return;
     const generation = ++setupGeneration;
     setupBusy = true;
     setupCancelling = false;
@@ -541,7 +604,7 @@ async function finishLateBrowserCancellation(job) {
 async function setupBrowser() {
     if (!standalone || config.mode !== "emulate" || browserSetupBusy) return;
     const url = $("#url").value.trim();
-    if (!window.confirm("Download and set up Chromium for Device emulation? This is a large Chromium download and can use significant network data and disk space. Apple Simulator needs no Chromium download.")) return;
+    if (!window.confirm("Download and set up Chromium for Device emulation? This is a large Chromium download and can use significant network data and disk space. The iOS Simulator needs no Chromium download.")) return;
     if (url) config.url = url;
     browserRunPending = !!url;
     const generation = ++browserSetupGeneration;
@@ -696,7 +759,7 @@ if (standalone) {
     form.onsubmit = event => {
         event.preventDefault();
         if (config.mode === "ios" && !config.simulator)
-            return simulatorError(Error("Choose an installed Simulator or Set up iOS."));
+            return simulatorError(Error("Choose an installed Simulator."));
         apply({ url: $("#url").value }, true);
     };
     $("#mode").onchange = async event => {
@@ -709,7 +772,7 @@ if (standalone) {
             const selected = await loadInventory();
             if (config.mode !== "ios") return;
             if (!selected) {
-                $("#hint").textContent = "Choose an installed Simulator or Set up iOS.";
+                $("#hint").textContent = "Choose an installed Simulator.";
                 return;
             }
             $("#hint").textContent = "";
@@ -726,7 +789,12 @@ if (standalone) {
         };
     }
     $("#simulator").onchange = event => chooseSimulator(event.target.value);
-    $("#setup-simulator").onclick = setupSimulator;
+    $("#create-simulator").onclick = openCreateDialog;
+    $("#cancel-create-simulator").onclick = () => $("#create-simulator-dialog").close();
+    $("#create-simulator-model").onclick = () => {
+        $("#create-simulator-dialog").close();
+        setupSimulator($("#simulator-model").value);
+    };
     $("#cancel-simulator-install").onclick = cancelSimulatorSetup;
     $("#setup-browser").onclick = setupBrowser;
     $("#cancel-browser-install").onclick = cancelBrowserSetup;

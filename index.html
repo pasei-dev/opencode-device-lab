@@ -12,11 +12,10 @@
     <input id="url" aria-label="Address" placeholder="Enter a URL" required autocomplete="off" spellcheck="false">
     <button>Open</button>
     <select id="mode" aria-label="Preview mode">
-      <option value="emulate">Device emulation</option><option value="ios">Apple Simulator</option>
+      <option value="emulate">Device emulation</option><option value="ios">iOS Simulator</option>
     </select>
     <select id="simulator" aria-label="Installed Simulator" hidden></select>
-    <select id="simulator-model" aria-label="Simulator model" hidden></select>
-    <button type="button" id="setup-simulator" hidden>Set up iOS</button>
+    <button type="button" id="create-simulator" hidden>Create Simulator…</button>
     <button type="button" id="cancel-simulator-install" hidden>Cancel setup</button>
     <button type="button" id="setup-browser" hidden>Set up Chromium</button>
     <button type="button" id="cancel-browser-install" hidden>Cancel Chromium setup</button>
@@ -28,12 +27,12 @@
     <button type="button" id="skin">Hide frame</button>
     <select id="cpu" aria-label="CPU slowdown"><option value="1">CPU 1×</option><option value="4">CPU 4×</option><option value="6">CPU 6×</option></select>
     <select id="network" aria-label="Network"><option value="native">Full speed</option><option value="4g">4G · 100 ms</option></select>
-    <button type="button" id="show" hidden>Open Simulator</button>
+    <button type="button" id="show" hidden>Show in Simulator</button>
     <span id="simulator-status" role="status" hidden></span>
     <span id="browser-status" role="status" hidden></span>
   </form>
   <main>
-    <div id="phone" data-device="mini">
+    <div id="phone" data-device="mini" data-notch="none" data-cutout-side="top">
       <div class="hardware" aria-hidden="true">
         <i class="mute"></i><i class="volume"></i><i class="power"></i>
         <i class="camera"></i><i class="home"></i>
@@ -47,9 +46,21 @@
           <span id="hint"></span>
         </div>
         <img id="frame" hidden draggable="false" alt="Emulated device preview">
+        <i id="cutout" aria-hidden="true"></i>
       </div>
     </div>
   </main>
   <output hidden></output>
+  <dialog id="create-simulator-dialog">
+    <div class="dialog-body">
+      <h2>Create a Simulator</h2>
+      <p>Choose an iOS model. A model that is already set up is reused instead of duplicated. A missing iOS runtime is a large Apple download and asks first.</p>
+      <select id="simulator-model" aria-label="Simulator model"></select>
+      <menu>
+        <button type="button" id="cancel-create-simulator">Cancel</button>
+        <button type="button" id="create-simulator-model">Continue</button>
+      </menu>
+    </div>
+  </dialog>
 </body>
 </html>

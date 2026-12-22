@@ -52,6 +52,22 @@ async function openPage(t) {
     return browser.newPage({ viewport: { width: 1000, height: 800 } });
 }
 
+async function openCreate(page) {
+    await page.evaluate(() => {
+        const select = document.querySelector("#simulator");
+        if (select.hidden || !select.options.length) return document.querySelector("#create-simulator").click();
+        select.value = "__create";
+        select.dispatchEvent(new Event("change"));
+    });
+    await page.waitForSelector("#create-simulator-dialog[open]");
+}
+
+async function startCreate(page, model) {
+    await openCreate(page);
+    await page.selectOption("#simulator-model", model);
+    await page.locator("#create-simulator-model").click();
+}
+
 async function mockApi(page, responder) {
     const requests = [];
     await page.route("**/api", async route => {
@@ -91,7 +107,7 @@ test("standalone controls separate emulation from the optional Apple Simulator",
             configured: installed.udid, devices: [installed], deviceTypes: [type],
         } };
         if (input.action === "run" && input.mode === "ios") return { status: 400, body: {
-            error: "Apple Simulator is optional. Choose Set up iOS or Device emulation.",
+            error: "iOS Simulator is optional. Create a Simulator or use Device emulation.",
         } };
         if (["installSimulator", "simulatorInstall", "cancelSimulatorInstall", "selectSimulator"].includes(input.action))
             throw Error(`Unexpected Simulator API call: ${input.action}`);
@@ -111,11 +127,14 @@ test("standalone controls separate emulation from the optional Apple Simulator",
     await page.waitForFunction(udid => document.querySelector("#simulator").value === udid, installed.udid);
     for (const selector of ["#device", "#cpu", "#network", "#rotate"])
         assert.ok(await page.locator(selector).isDisabled(), `${selector} should be emulation-only`);
-    for (const selector of ["#simulator", "#simulator-model", "#setup-simulator", "#show"])
+    for (const selector of ["#simulator", "#show"])
         assert.ok(await page.locator(selector).isVisible(), `${selector} should be visible in standalone iOS mode`);
+    assert.ok(await page.locator("#create-simulator").isHidden(), "installed Simulators already have a picker");
+    assert.ok(await page.locator("#create-simulator-dialog").isHidden(), "the create dialog starts closed");
     assert.equal(await page.locator("#phone").getAttribute("data-device"), "ios");
-    assert.equal(await page.locator("#frame").getAttribute("alt"), "Safari in Apple Simulator");
-    assert.equal(await page.locator(".hardware").evaluate(hardware => getComputedStyle(hardware).display), "none");
+    assert.equal(await page.locator("#frame").getAttribute("alt"), "Safari in the iOS Simulator");
+    assert.notEqual(await page.locator(".hardware").evaluate(hardware => getComputedStyle(hardware).display), "none",
+        "the iOS preview keeps the device frame");
     assert.equal(requests.filter(input => input.action === "installSimulator").length, 0, "mode switch must not install");
 
     await page.selectOption("#mode", "emulate");
@@ -123,8 +142,7 @@ test("standalone controls separate emulation from the optional Apple Simulator",
         assert.ok(await page.locator(selector).isEnabled(), `${selector} should be re-enabled`);
     assert.ok(await page.locator("#show").isHidden());
     assert.ok(await page.locator("#simulator").isHidden());
-    assert.ok(await page.locator("#simulator-model").isHidden());
-    assert.ok(await page.locator("#setup-simulator").isHidden());
+    assert.ok(await page.locator("#create-simulator").isHidden());
 
     const url = `http://127.0.0.1:${fixture.address().port}/`;
     await page.fill("#url", url);
@@ -135,7 +153,7 @@ test("standalone controls separate emulation from the optional Apple Simulator",
     await page.waitForFunction(() => document.querySelector("output").textContent.includes("TTFB"));
 
     await page.selectOption("#mode", "ios");
-    await page.waitForFunction(() => document.querySelector("output").textContent.includes("Apple Simulator is optional"));
+    await page.waitForFunction(() => document.querySelector("output").textContent.includes("iOS Simulator is optional"));
     assert.ok(await page.locator("#mode").isEnabled(), "mode must remain switchable after an iOS setup error");
     await page.selectOption("#mode", "emulate");
     await page.waitForSelector("#frame:not([hidden])");
@@ -184,10 +202,10 @@ test("standalone Chromium setup is explicit, pollable, and retries a pending URL
     assert.equal(requests.filter(input => input.action === "browserStatus").length, 1);
 
     await page.selectOption("#mode", "ios");
-    await page.waitForFunction(() => document.querySelector("#simulator-status").textContent.includes("No installed Simulator"));
+    await page.waitForFunction(() => document.querySelector("#simulator-status").textContent.includes("No Simulator installed yet"));
     for (const selector of ["#setup-browser", "#cancel-browser-install", "#browser-status"])
         assert.ok(await page.locator(selector).isHidden(), `${selector} must not be an iOS requirement`);
-    assert.ok(await page.locator("#setup-simulator").isVisible());
+    assert.ok(await page.locator("#create-simulator").isVisible());
     await page.selectOption("#mode", "emulate");
     await page.locator("#setup-browser").waitFor({ state: "visible" });
     assert.equal(installs, 0, "mode switches must not download Chromium");
@@ -554,16 +572,17 @@ test("standalone Simulator setup is explicit, pollable, cancellable, and uses ac
     await page.goto(origin);
     await page.selectOption("#device", "pro");
     await page.selectOption("#mode", "ios");
-    await page.waitForFunction(() => document.querySelector("#simulator").options.length === 2
+    await page.waitForFunction(() => document.querySelector("#simulator").options.length === 3
         && !document.querySelector("#simulator").disabled);
     assert.equal(installCount, 0, "inventory and mode selection must not start an install");
 
     await page.selectOption("#simulator", existing.udid);
     await page.waitForFunction(name => document.querySelector("#simulator-status").textContent === `${name} selected.`, existing.name);
     await page.fill("#url", "http://example.test/");
+    await openCreate(page);
     await page.selectOption("#simulator-model", proMax.identifier);
     page.once("dialog", async dialog => dialog.dismiss());
-    await page.locator("#setup-simulator").click();
+    await page.locator("#create-simulator-model").click();
     assert.equal(installCount, 0, "dismissing approval must not start an install");
 
     page.once("dialog", async dialog => {
@@ -571,7 +590,7 @@ test("standalone Simulator setup is explicit, pollable, cancellable, and uses ac
         assert.match(dialog.message(), /missing, Apple may download a large iOS runtime/);
         await dialog.accept();
     });
-    await page.locator("#setup-simulator").click();
+    await startCreate(page, proMax.identifier);
     await page.waitForFunction(() => document.querySelector("#simulator-status").textContent === "Setting up iOS…");
     assert.ok(await page.locator("#cancel-simulator-install").isEnabled());
     assert.match(await page.locator("#simulator-status").textContent(), /Setting up iOS/);
@@ -581,8 +600,8 @@ test("standalone Simulator setup is explicit, pollable, cancellable, and uses ac
     await page.waitForSelector("#frame:not([hidden])");
     await page.waitForFunction(() => document.querySelector("#phone").style.getPropertyValue("--width") === "440px"
         && document.querySelector("#phone").style.getPropertyValue("--height") === "956px");
-    assert.ok(await page.locator("#phone").evaluate(phone => phone.classList.contains("bare")));
-    assert.equal(await page.locator(".hardware").evaluate(hardware => getComputedStyle(hardware).display), "none");
+    assert.equal(await page.locator("#phone").evaluate(phone => phone.classList.contains("bare")), false);
+    assert.notEqual(await page.locator(".hardware").evaluate(hardware => getComputedStyle(hardware).display), "none");
 
     const installs = requests.filter(input => input.action === "installSimulator");
     assert.equal(installs.length, 1);
@@ -598,7 +617,7 @@ test("standalone Simulator setup is explicit, pollable, cancellable, and uses ac
     assert.equal(run.network, "native");
 
     page.once("dialog", async dialog => dialog.accept());
-    await page.locator("#setup-simulator").click();
+    await startCreate(page, proMax.identifier);
     await page.waitForFunction(() => document.querySelector("#simulator-status").textContent === "Setting up iOS…");
     assert.ok(await page.locator("#cancel-simulator-install").isEnabled());
     await page.locator("#cancel-simulator-install").click();
@@ -636,18 +655,17 @@ test("standalone Simulator cancellation before the start response cancels the la
     await page.goto(origin);
     await page.selectOption("#mode", "ios");
     await page.waitForFunction(() => {
-        const models = document.querySelector("#simulator-model");
-        return models.options.length === 2 && !models.disabled && !document.querySelector("#setup-simulator").disabled;
+        const create = document.querySelector("#create-simulator");
+        return !create.hidden && !create.disabled;
     });
-    await page.selectOption("#simulator-model", type.identifier);
     page.once("dialog", async dialog => dialog.accept());
-    await page.locator("#setup-simulator").click();
+    await startCreate(page, type.identifier);
     await startStarted;
     assert.ok(await page.locator("#cancel-simulator-install").isVisible());
     assert.ok(await page.locator("#cancel-simulator-install").isEnabled(), "cancel must work before a job ID arrives");
     await page.locator("#cancel-simulator-install").click();
     await page.waitForFunction(() => document.querySelector("#simulator-status").textContent === "Cancelling Simulator setup…");
-    assert.ok(await page.locator("#setup-simulator").isDisabled());
+    assert.ok(await page.locator("#create-simulator").isDisabled());
     assert.ok(await page.locator("#cancel-simulator-install").isDisabled());
     assert.ok(await page.locator("#mode").isDisabled());
     assert.equal(requests.filter(input => input.action === "cancelSimulatorInstall").length, 0);
@@ -666,7 +684,7 @@ test("standalone Simulator cancellation before the start response cancels the la
     assert.equal(requests.filter(input => input.action === "selectSimulator").length, 0);
     assert.equal(requests.filter(input => input.action === "run").length, 0);
     await page.waitForFunction(() => document.querySelector("#simulator-status").textContent === "Simulator setup cancelled.");
-    assert.ok(await page.locator("#setup-simulator").isEnabled());
+    assert.ok(await page.locator("#create-simulator").isEnabled());
     assert.ok(await page.locator("#mode").isEnabled());
     assert.deepEqual(errors, []);
 });
@@ -701,12 +719,11 @@ test("standalone Simulator late cleanup failure retains retry and expiry release
     await page.goto(origin);
     await page.selectOption("#mode", "ios");
     await page.waitForFunction(() => {
-        const models = document.querySelector("#simulator-model");
-        return models.options.length === 2 && !models.disabled && !document.querySelector("#setup-simulator").disabled;
+        const create = document.querySelector("#create-simulator");
+        return !create.hidden && !create.disabled;
     });
-    await page.selectOption("#simulator-model", type.identifier);
     page.once("dialog", async dialog => dialog.accept());
-    await page.locator("#setup-simulator").click();
+    await startCreate(page, type.identifier);
     await startStarted;
     await page.locator("#cancel-simulator-install").click();
     releaseStart();
@@ -716,7 +733,7 @@ test("standalone Simulator late cleanup failure retains retry and expiry release
 
     await page.locator("#cancel-simulator-install").click();
     await page.waitForFunction(() => document.querySelector("#simulator-status").textContent === "Simulator setup cancelled.");
-    assert.ok(await page.locator("#setup-simulator").isEnabled());
+    assert.ok(await page.locator("#create-simulator").isEnabled());
     assert.ok(await page.locator("#mode").isEnabled());
     assert.deepEqual(requests.filter(input => input.action === "cancelSimulatorInstall").map(input => input.id),
         ["late-simulator-job", "late-simulator-job"]);
@@ -756,12 +773,11 @@ test("standalone Simulator automatic cleanup excludes overlapping cancellation",
     await page.goto(origin);
     await page.selectOption("#mode", "ios");
     await page.waitForFunction(() => {
-        const models = document.querySelector("#simulator-model");
-        return models.options.length === 2 && !models.disabled && !document.querySelector("#setup-simulator").disabled;
+        const create = document.querySelector("#create-simulator");
+        return !create.hidden && !create.disabled;
     });
-    await page.selectOption("#simulator-model", type.identifier);
     page.once("dialog", async dialog => dialog.accept());
-    await page.locator("#setup-simulator").click();
+    await startCreate(page, type.identifier);
     await cancelStarted;
     assert.ok(await page.locator("#cancel-simulator-install").isDisabled());
     assert.ok(await page.locator("#mode").isDisabled());
@@ -771,24 +787,23 @@ test("standalone Simulator automatic cleanup excludes overlapping cancellation",
 
     releaseCancel();
     await page.waitForFunction(message => {
-        const setup = document.querySelector("#setup-simulator");
+        const setup = document.querySelector("#create-simulator");
         const cancel = document.querySelector("#cancel-simulator-install");
         const status = document.querySelector("#simulator-status");
         return status.textContent === message && status.dataset.error === "true"
             && document.querySelector("output").textContent === message
             && setup.disabled && !cancel.hidden && !cancel.disabled
-            && document.querySelector("#mode").disabled && document.querySelector("#simulator-model").disabled;
+            && document.querySelector("#mode").disabled;
     }, message);
     assert.equal(requests.filter(input => input.action === "simulatorInstall").length, 1);
     assert.equal(requests.filter(input => input.action === "selectSimulator").length, 0);
 
     await page.locator("#cancel-simulator-install").click();
     await page.waitForFunction(() => {
-        const setup = document.querySelector("#setup-simulator");
+        const setup = document.querySelector("#create-simulator");
         const cancel = document.querySelector("#cancel-simulator-install");
         return document.querySelector("#simulator-status").textContent === "Simulator setup cancelled."
-            && !setup.disabled && cancel.hidden && !document.querySelector("#mode").disabled
-            && !document.querySelector("#simulator-model").disabled;
+            && !setup.disabled && cancel.hidden && !document.querySelector("#mode").disabled;
     });
     assert.deepEqual(requests.filter(input => input.action === "cancelSimulatorInstall").map(input => input.id), [jobId, jobId]);
     assert.deepEqual(errors, []);
@@ -831,9 +846,10 @@ test("embedded Rune keeps native controls and accepts Simulator UDIDs and actual
     await page.goto(`${origin}/#rune`);
     await page.waitForFunction(() => window.deviceLabMessages.some(message => message.ready));
     assert.ok(await page.locator("form").isHidden());
-    for (const selector of ["#simulator", "#simulator-model", "#setup-simulator", "#cancel-simulator-install",
+    for (const selector of ["#simulator", "#create-simulator", "#cancel-simulator-install",
         "#simulator-status", "#setup-browser", "#cancel-browser-install", "#browser-status"])
         assert.ok(await page.locator(selector).evaluate(control => control.hidden), `${selector} must remain native-Rune-owned`);
+    assert.ok(await page.locator("#create-simulator-dialog").isHidden(), "Rune must not open the standalone create dialog");
 
     await page.evaluate(config => window.dispatchEvent(new CustomEvent("opencode:message", {
         detail: { config, run: true },
@@ -851,7 +867,7 @@ test("embedded Rune keeps native controls and accepts Simulator UDIDs and actual
     await page.waitForSelector("#frame:not([hidden])");
     await page.waitForFunction(() => document.querySelector("#phone").style.getPropertyValue("--width") === "852px"
         && document.querySelector("#phone").style.getPropertyValue("--height") === "393px");
-    assert.ok(await page.locator("#phone").evaluate(phone => phone.classList.contains("bare")));
+    assert.equal(await page.locator("#phone").evaluate(phone => phone.classList.contains("bare")), false);
     assert.equal(requests.filter(input => ["installSimulator", "simulatorInstall", "cancelSimulatorInstall", "selectSimulator"]
         .includes(input.action)).length, 0);
     assert.equal(requests.filter(input => ["browserStatus", "installBrowser", "browserInstall", "cancelBrowserInstall"]

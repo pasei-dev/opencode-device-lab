@@ -36,16 +36,17 @@ Open a session and run:
 
 | Control | What it does |
 | --- | --- |
+| Emulate / iOS Simulator | Switch between Chromium emulation and real Safari. The badge beside the switch always says which engine is live. |
 | Device | Choose an emulated iPhone or Pixel preset. |
-| Rotate and frame | Switch orientation or hide the hardware frame. |
+| Rotate and frame | Switch orientation or show/hide the device frame. |
 | CPU | Select normal speed or 4×/6× slowdown. |
 | Network | Use full speed or 4G with 100 ms latency, 4 Mbps down, and 1 Mbps up. |
 | Benchmark | Compare the median of three fresh loads with the previous run at the same settings. |
 | Set up Chromium | Approve the one-time Playwright download required for emulation. |
-| Apple Simulator | Switch between Chromium emulation and real Safari. |
-| Set up iOS | Choose any Apple iOS Simulator model and install it if needed. |
+| Simulator | One list of installed iOS Simulators, plus **Create Simulator…** for another model. |
+| Show in Simulator | Open Apple’s Simulator app to type or use gestures. Clicking the preview does the same. |
 
-The panel supports navigation, tap, text, keys, scrolling, and PNG captures. Live metrics include TTFB, FCP, LCP, load time, cumulative layout shift, and horizontal overflow.
+The panel supports navigation, tap, text, keys, scrolling, and PNG captures. Live metrics include TTFB, FCP, LCP, load time, cumulative layout shift, and horizontal overflow. The device frame shows the notch, Dynamic Island, or punch-hole cutout for the selected screen, and the status line names the engine, device, and cutout.
 
 ### Agent-controlled panel
 
@@ -59,7 +60,7 @@ With the session open in OpenCode Desktop, the agent can call `rune_device_lab_o
 {"action":"frame","image":false}
 ```
 
-Preview actions include `frame`, `tap`, `text`, `key`, `scroll`, `back`, `forward`, `reload`, `benchmark`, `screenshot`, and `show`. Frame results omit base64 image data by default; `image: true` returns an MCP image with metrics and navigation metadata. `screenshot` returns a PNG over MCP with its dimensions, URL, generation, mode, and Downloads filename, while preserving the Downloads copy. Preview calls answer within 25 seconds so a slow page can be retried after the panel finishes. The session must be open in Desktop; subagent calls target its open ancestor or sibling session.
+Preview actions include `frame`, `tap`, `text`, `key`, `scroll`, `back`, `forward`, `reload`, `benchmark`, `screenshot`, and `show`. Frame results omit base64 image data by default; `image: true` returns an MCP image with metrics and navigation metadata. `screenshot` returns a PNG over MCP with its dimensions, URL, generation, mode, and Downloads filename, while preserving the Downloads copy. `frame`, `screenshot`, and `status` also return a `device` descriptor with the screen size, pixel ratio, orientation, cutout geometry, and safe-area insets. Tap coordinates use the frame’s coordinate space, so keep interactive UI clear of the cutout. Preview calls answer within 25 seconds so a slow page can be retried after the panel finishes. The session must be open in Desktop; subagent calls target its open ancestor or sibling session.
 
 Native actions control the same pane:
 
@@ -77,7 +78,11 @@ Apple Simulator mode uses the configured Device Lab UDID when `simulator` is omi
 
 ## Optional real Safari
 
-Choose **Apple Simulator → Set up iOS**, select a model from Apple’s device-type catalog, and confirm. The catalog remains available when no runtime is installed. Device Lab creates and selects a Simulator with that model. If a compatible runtime is missing, Apple’s large iOS runtime downloads only after your confirmation. Installed Simulators appear in the panel’s Simulator selector. Agents can perform the same flow with `configure` mode `ios`, `setup_ios`, and `status`, or use the plugin’s `device_lab_simulators`, `device_lab_install_ios`, and `device_lab_select_ios` tools. The server install tool accepts an Apple `deviceType` identifier and a `download` boolean. It must ask you before passing `download: true`.
+Switch to **iOS Simulator**. If a Device Lab Simulator is already configured, the panel selects it and starts real Safari. Otherwise the Simulator picker lists every installed iOS Simulator. **Create Simulator…** in that picker selects a model from Apple’s catalog; an existing Device Lab device for that model is reused instead of duplicated, and a missing compatible runtime downloads only after your confirmation. Installed Simulators and the create action share one list, so there is no second device list to reconcile.
+
+The Simulator is shown inside the panel with its device frame and cutout. **Show in Simulator** (or clicking the preview) opens Apple’s Simulator app when you need to type or use gestures. Device Lab resolves `Simulator.app` under the active Xcode developer directory, any `/Applications/Xcode*.app` bundle, `/Applications`, or `/System/Applications`; on Xcode 27 hosts that ship DeviceHub instead, it opens DeviceHub. Set `DEVICE_LAB_SIMULATOR_APP` to override the app path, or `DEVICE_LAB_DEVELOPER_DIR` to override the Xcode developer directory. The `show` action reports a clear error when neither Apple app is installed.
+
+Agents can perform the same flow with `configure` mode `ios`, `setup_ios`, and `status`, or use the plugin’s `device_lab_simulators`, `device_lab_install_ios`, and `device_lab_select_ios` tools. The server install tool accepts an Apple `deviceType` identifier and a `download` boolean. It must ask you before passing `download: true`.
 
 Safari input happens in Apple Simulator. Metrics, benchmarks, CPU throttling, and network throttling remain emulation-only. The OpenCode server and Desktop app must run on the same Mac for Simulator setup and capture.
 
@@ -98,6 +103,7 @@ Actions run in order, stdout is one JSON object, and the companion starts and st
 
 - Device emulation uses Chromium, not WebKit. Its measurements are not Safari results.
 - Real Safari supports the iPhone and iPad models in Apple’s device-type catalog when a compatible installed or approved downloadable runtime is available. Tap and text input happen in Apple Simulator.
+- `show` needs Apple’s Simulator app (bundled with Xcode) or, on Xcode 27 hosts, DeviceHub. The plugin cannot ship either app.
 - Chromium and iOS runtime downloads are large and require explicit approval. Device emulation needs Chromium but no Xcode; real Safari needs an iOS runtime but no Chromium.
 - Benchmark results vary with the host and network. Comparisons require matching settings.
 

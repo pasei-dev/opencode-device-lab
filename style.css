@@ -28,6 +28,12 @@ main { flex: 1; min-height: 0; display: grid; place-items: center; overflow: hid
     0 2px 3px #0002, 0 9px 22px -9px #0005;
   transform: scale(var(--fit, 1));
 }
+#phone[data-device="ios"] {
+  --rim: 34px;
+  --radius: 120px;
+  --end: 34px;
+}
+#phone[data-device="ios"][data-notch="none"] { --radius: 60px }
 #phone.landscape { padding: var(--rim) var(--end) }
 #screen {
   position: relative; width: var(--width, 375px); height: var(--height, 812px);
@@ -37,7 +43,7 @@ main { flex: 1; min-height: 0; display: grid; place-items: center; overflow: hid
 #screen:focus-visible { outline: 3px solid Highlight; outline-offset: 3px }
 #frame { width: 100%; height: 100%; display: block; cursor: crosshair }
 [data-device="ios"] #frame { cursor: pointer }
-[data-device="ios"] .home { display: none }
+[data-device="ios"] .camera, [data-device="ios"] .home { display: none }
 #idle { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 16px; color: #b7b9bf; font-size: 17px }
 #idle svg { color: #898c92 }
 #hint:empty { display: none }
@@ -72,3 +78,42 @@ main { flex: 1; min-height: 0; display: grid; place-items: center; overflow: hid
 #phone.bare { padding: 0; box-shadow: 0 0 0 1px #8885; border-radius: 0 }
 .bare .hardware { display: none }
 .bare #screen { border-radius: 0 }
+.bare #cutout { display: none }
+
+#cutout { display: none }
+[data-device="ios"] #cutout {
+  display: block;
+  position: absolute;
+  z-index: 2;
+  top: var(--cutout-top, 0);
+  left: 50%;
+  width: var(--cutout-width, 0);
+  height: var(--cutout-height, 0);
+  transform: translateX(-50%);
+  background: #060607;
+  border-radius: 0 0 var(--cutout-radius, 0) var(--cutout-radius, 0);
+}
+[data-device="ios"][data-notch="dynamic-island"] #cutout { border-radius: var(--cutout-radius, 0) }
+[data-device="ios"][data-notch="punch-hole"] #cutout { border-radius: 50% }
+[data-device="ios"][data-cutout-side="left"] #cutout {
+  top: 50%;
+  left: 0;
+  transform: translateY(-50%);
+  border-radius: 0 var(--cutout-radius, 0) var(--cutout-radius, 0) 0;
+}
+
+dialog {
+  border: 0;
+  border-radius: 12px;
+  padding: 20px;
+  min-width: 300px;
+  max-width: 420px;
+  background: Canvas;
+  color: CanvasText;
+  box-shadow: 0 24px 70px -20px #0009;
+}
+dialog::backdrop { background: #0006 }
+dialog h2 { margin: 0 0 8px; font-size: 15px }
+dialog p { margin: 0 0 12px; line-height: 1.45; color: GrayText }
+dialog select { width: 100%; margin-bottom: 14px }
+dialog menu { display: flex; justify-content: flex-end; gap: 8px; margin: 0; padding: 0 }

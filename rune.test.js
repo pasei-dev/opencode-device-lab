@@ -802,6 +802,12 @@ test("cancelling Chromium polling stops before another poll and does not run", a
     assert.equal(h.toasts.some(toast => /Chromium is ready/.test(toast.message)), false);
 });
 
+function startSimulatorSetup(h) {
+    const button = control(h.render(), "device-lab-create-simulator");
+    if (button) return button.onPress();
+    return selection(h.render(), "device-lab-ios-device").onChange({ value: "__create" });
+}
+
 test("cancelling iOS polling stops before another poll and does not run", async () => {
     const inventory = {
         devices: [],
@@ -825,16 +831,16 @@ test("cancelling iOS polling stops before another poll and does not run", async 
     control(h.render(), "device-lab-mode").onPress();
     await h.flush();
 
-    const installing = control(h.render(), "device-lab-setup-ios").onPress();
+    const installing = startSimulatorSetup(h);
     await h.flush();
     assert.equal(h.waits.length, 1);
-    await control(h.render(), "device-lab-setup-ios").onPress();
+    await control(h.render(), "device-lab-cancel-ios").onPress();
     assert.deepEqual({ ...h.method("cancelSimulatorInstall")[0].input }, { id: "ios-job" });
 
     await h.releaseWait();
     await installing;
     assert.equal(h.method("simulatorInstall").length, 0);
-    assert.equal(control(h.render(), "device-lab-setup-ios").text, "Set up iOS");
+    assert.equal(control(h.render(), "device-lab-create-simulator").text, "Create Simulator…");
     assert.equal(h.messages.some(entry => entry.message.run === true), false);
 });
 
@@ -856,7 +862,7 @@ test("superseded mode inventory cannot affect a newer iOS setup", async () => {
         h.ready(url);
         control(h.render(), "device-lab-mode").onPress();
         await h.flush();
-        const installing = control(h.render(), "device-lab-setup-ios").onPress();
+        const installing = startSimulatorSetup(h);
         await h.flush();
         assert.equal(h.method("installSimulator").length, 1, outcome);
         const messages = h.messages.length;
@@ -866,10 +872,10 @@ test("superseded mode inventory cannot affect a newer iOS setup", async () => {
         await h.flush();
 
         assert.equal(h.messages.length, messages, outcome);
-        assert.equal(control(h.render(), "device-lab-setup-ios").disabled, false, outcome);
+        assert.equal(control(h.render(), "device-lab-cancel-ios").disabled, false, outcome);
         assert.equal(find(node => node.name === "text" && node.args[0] === "Stale inventory failed.", h.render()), undefined, outcome);
 
-        await control(h.render(), "device-lab-setup-ios").onPress();
+        await control(h.render(), "device-lab-cancel-ios").onPress();
         await h.releaseWait();
         await installing;
     }
@@ -901,7 +907,7 @@ test("a stale Simulator selection cannot start a preview during setup", async ()
     h.messages.length = 0;
     selection(h.render(), "device-lab-ios-device").onChange({ value: second.udid });
     await h.flush();
-    const installing = control(h.render(), "device-lab-setup-ios").onPress();
+    const installing = startSimulatorSetup(h);
     await h.flush();
     const messages = h.messages.length;
 
@@ -909,8 +915,8 @@ test("a stale Simulator selection cannot start a preview during setup", async ()
     await h.flush();
 
     assert.equal(h.messages.length, messages);
-    assert.equal(control(h.render(), "device-lab-setup-ios").disabled, false);
-    await control(h.render(), "device-lab-setup-ios").onPress();
+    assert.equal(control(h.render(), "device-lab-cancel-ios").disabled, false);
+    await control(h.render(), "device-lab-cancel-ios").onPress();
     await h.releaseWait();
     await installing;
 });
@@ -937,24 +943,24 @@ test("iOS automatic cleanup excludes manual cancellation until it settles", asyn
     control(h.render(), "device-lab-mode").onPress();
     await h.flush();
 
-    const installing = control(h.render(), "device-lab-setup-ios").onPress();
+    const installing = startSimulatorSetup(h);
     await h.flush();
     await h.releaseWait();
     assert.equal(h.method("cancelSimulatorInstall").length, 1);
-    assert.equal(control(h.render(), "device-lab-setup-ios").disabled, true);
-    await control(h.render(), "device-lab-setup-ios").onPress();
+    assert.equal(control(h.render(), "device-lab-cancel-ios").disabled, true);
+    await control(h.render(), "device-lab-cancel-ios").onPress();
     assert.equal(h.method("cancelSimulatorInstall").length, 1);
 
     cancellation.reject(Error("Cancellation failed."));
     await installing;
-    assert.equal(control(h.render(), "device-lab-setup-ios").text, "Cancel iOS setup");
-    assert.equal(control(h.render(), "device-lab-setup-ios").disabled, false);
+    assert.equal(control(h.render(), "device-lab-cancel-ios").text, "Cancel setup");
+    assert.equal(control(h.render(), "device-lab-cancel-ios").disabled, false);
     assert.ok(h.toasts.some(toast => toast.kind === "error" && toast.message === "Simulator polling failed."));
 
     cancel = () => ({ id: "ios-job", state: "error" });
-    await control(h.render(), "device-lab-setup-ios").onPress();
+    await control(h.render(), "device-lab-cancel-ios").onPress();
     assert.equal(h.method("cancelSimulatorInstall").length, 2);
-    assert.equal(control(h.render(), "device-lab-setup-ios").text, "Set up iOS");
+    assert.equal(control(h.render(), "device-lab-create-simulator").text, "Create Simulator…");
 });
 
 test("a failed late iOS cleanup retains the job for retry", async () => {
@@ -981,22 +987,22 @@ test("a failed late iOS cleanup retains the job for retry", async () => {
     control(h.render(), "device-lab-mode").onPress();
     await h.flush();
 
-    const installing = control(h.render(), "device-lab-setup-ios").onPress();
+    const installing = startSimulatorSetup(h);
     await h.flush();
-    await control(h.render(), "device-lab-setup-ios").onPress();
+    await control(h.render(), "device-lab-cancel-ios").onPress();
     start.resolve({ id: "late-ios-job", state: "running" });
     await installing;
 
     assert.equal(h.method("cancelSimulatorInstall").length, 1);
-    assert.equal(control(h.render(), "device-lab-setup-ios").text, "Cancel iOS setup");
-    assert.equal(control(h.render(), "device-lab-setup-ios").disabled, false);
+    assert.equal(control(h.render(), "device-lab-cancel-ios").text, "Cancel setup");
+    assert.equal(control(h.render(), "device-lab-cancel-ios").disabled, false);
     assert.equal(control(h.render(), "device-lab-mode").disabled, true);
     assert.equal(h.method("simulatorInstall").length, 0);
 
     cancelFails = false;
-    await control(h.render(), "device-lab-setup-ios").onPress();
+    await control(h.render(), "device-lab-cancel-ios").onPress();
     assert.equal(h.method("cancelSimulatorInstall").length, 2);
-    assert.equal(control(h.render(), "device-lab-setup-ios").text, "Set up iOS");
+    assert.equal(control(h.render(), "device-lab-create-simulator").text, "Create Simulator…");
     assert.equal(control(h.render(), "device-lab-mode").disabled, false);
 });
 
@@ -1007,6 +1013,7 @@ test("a cancelled setup cannot apply a stale Simulator inventory", async () => {
     const type = { identifier: iosDeviceType, name: "iPhone 16 Pro" };
     let requests = 0;
     const h = createHarness({
+        select: iosDeviceType,
         responses: {
             simulators: () => ++requests === 1
                 ? { devices: [original], deviceTypes: [type], configured: original.udid }
@@ -1018,20 +1025,20 @@ test("a cancelled setup cannot apply a stale Simulator inventory", async () => {
     await h.flush();
     assert.equal(selection(h.render(), "device-lab-ios-device").value, original.udid);
 
-    const installing = control(h.render(), "device-lab-setup-ios").onPress();
+    const installing = startSimulatorSetup(h);
     await h.flush();
-    await control(h.render(), "device-lab-setup-ios").onPress();
+    await control(h.render(), "device-lab-cancel-ios").onPress();
     delayed.resolve({ devices: [replacement], deviceTypes: [type], configured: replacement.udid });
     await installing;
 
     assert.equal(selection(h.render(), "device-lab-ios-device").value, original.udid);
     assert.equal(h.method("installSimulator").length, 0);
-    assert.equal(control(h.render(), "device-lab-setup-ios").text, "Set up iOS");
+    assert.equal(selection(h.render(), "device-lab-ios-device").disabled, false);
 });
 
 test("iOS setup selects a model, confirms the runtime cost, and polls installation", async () => {
     const inventory = {
-        devices: [{ udid: "UDID-1", name: "iPhone 16 Pro" }],
+        devices: [{ udid: "UDID-1", name: "iPhone 16 Pro", runtimeName: "iOS 27.3", deviceTypeIdentifier: iosDeviceType }],
         deviceTypes: [{ identifier: iosDeviceType, name: "iPhone 16 Pro" }],
         configured: "UDID-1",
     };
@@ -1052,15 +1059,15 @@ test("iOS setup selects a model, confirms the runtime cost, and polls installati
     control(h.render(), "device-lab-mode").onPress();
     await h.flush();
 
-    const installing = control(h.render(), "device-lab-setup-ios").onPress();
+    const installing = startSimulatorSetup(h);
     await h.flush();
     assert.equal(h.selections.length, 1);
-    assert.equal(h.selections[0].title, "Choose an iOS Simulator model");
+    assert.equal(h.selections[0].title, "Create a Simulator");
     assert.deepEqual(Array.from(h.selections[0].options, option => ({ ...option })), [
         { value: iosDeviceType, label: "iPhone 16 Pro" },
     ]);
     assert.equal(h.confirmations.length, 1);
-    assert.equal(h.confirmations[0].title, "Set up iPhone 16 Pro?");
+    assert.equal(h.confirmations[0].title, "Create iPhone 16 Pro?");
     assert.match(h.confirmations[0].body, /large iOS runtime will be downloaded/);
     const installs = h.method("installSimulator");
     assert.equal(installs.length, 1);
@@ -1070,9 +1077,60 @@ test("iOS setup selects a model, confirms the runtime cost, and polls installati
     await h.releaseWait();
     await installing;
     assert.deepEqual({ ...h.method("simulatorInstall")[0].input }, { id: "ios-job" });
-    assert.equal(control(h.render(), "device-lab-setup-ios").text, "Set up iOS");
+    assert.equal(selection(h.render(), "device-lab-ios-device").value, "UDID-1");
     assert.ok(h.toasts.some(toast => toast.kind === "info" && /iPhone 16 Pro is ready/.test(toast.message)));
     assert.equal(h.method("installBrowser").length, 0);
+});
+
+test("the Simulator picker is one list and reuses an existing Device Lab model", async () => {
+    const existing = {
+        udid: "UDID-DEVICE-LAB", name: "Device Lab — iPhone 16 Pro", runtimeName: "iOS 27.3",
+        deviceTypeIdentifier: iosDeviceType,
+    };
+    const other = {
+        udid: "UDID-OTHER", name: "iPhone SE", runtimeName: "iOS 27.3",
+        deviceTypeIdentifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation",
+    };
+    const inventory = {
+        devices: [existing, other],
+        deviceTypes: [
+            { identifier: iosDeviceType, name: "iPhone 16 Pro" },
+            { identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation", name: "iPhone SE" },
+        ],
+        configured: existing.udid,
+    };
+    const h = createHarness({
+        confirm: true,
+        select: iosDeviceType,
+        responses: {
+            simulators: () => inventory,
+            installSimulator: () => ({ id: "ios-job", state: "ready", device: existing }),
+        },
+    });
+    await h.focus();
+    control(h.render(), "device-lab-mode").onPress();
+    await h.flush();
+
+    const picker = selection(h.render(), "device-lab-ios-device");
+    assert.deepEqual(Array.from(picker.options, option => ({ ...option })), [
+        { value: "", label: "Choose Simulator" },
+        { value: existing.udid, label: "iPhone 16 Pro (Device Lab) · iOS 27.3" },
+        { value: other.udid, label: "iPhone SE · iOS 27.3" },
+        { value: "__create", label: "Create Simulator…" },
+    ]);
+    assert.equal(control(h.render(), "device-lab-create-simulator"), undefined, "the create action lives in the picker");
+    assert.equal(control(h.render(), "device-lab-setup-ios"), undefined, "no separate setup button");
+
+    const installing = startSimulatorSetup(h);
+    await h.flush();
+    assert.deepEqual(Array.from(h.selections[0].options, option => ({ ...option })), [
+        { value: iosDeviceType, label: "iPhone 16 Pro · already set up" },
+        { value: "com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation", label: "iPhone SE" },
+    ]);
+    assert.equal(h.confirmations[0].title, "Use iPhone 16 Pro?");
+    assert.match(h.confirmations[0].body, /already set up/);
+    await installing;
+    assert.equal(selection(h.render(), "device-lab-ios-device").value, existing.udid);
 });
 
 test("native status without a panel reports an empty idle snapshot without RPC", async () => {
@@ -1115,7 +1173,7 @@ test("native setup validation rejects missing approval, invalid iOS arguments, a
         /Explicit Chromium download approval/);
     await assert.rejects(h.callTool("device_lab_action", {
         action: "setup_ios", deviceType: iosDeviceType, download: true,
-    }), /Switch to Apple Simulator mode/);
+    }), /Switch to iOS Simulator mode/);
     assert.equal(h.calls.length, 0);
 
     const mode = plain(await h.callTool("device_lab_action", {
@@ -1170,7 +1228,7 @@ test("native configure validates settings, changes bare and mode, and selects a 
     }), /Invalid mode setting/);
     await assert.rejects(h.callTool("device_lab_action", {
         action: "configure", setting: "simulator", value: selected.udid,
-    }), /Switch to Apple Simulator mode/);
+    }), /Switch to iOS Simulator mode/);
     assert.equal(h.calls.length, 0, "invalid configuration performs no RPC");
 
     for (const [setting, value] of [

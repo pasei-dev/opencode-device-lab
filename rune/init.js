@@ -27,10 +27,10 @@ module.exports = plugin.defineWindow((ctx) => {
         "setup_ios", "cancel_ios_setup", "close",
     ];
     const devices = [
-        { value: "mini", label: "iPhone 13 mini" },
-        { value: "se", label: "iPhone SE" },
-        { value: "pro", label: "iPhone 16 Pro" },
-        { value: "pixel", label: "Pixel 7" },
+        { value: "mini", label: "iPhone 13 mini", notch: "notch" },
+        { value: "se", label: "iPhone SE", notch: "none" },
+        { value: "pro", label: "iPhone 16 Pro", notch: "dynamic-island" },
+        { value: "pixel", label: "Pixel 7", notch: "punch-hole" },
     ];
     const menus = {
         device: { label: "Emulated device", options: devices },
@@ -111,6 +111,7 @@ module.exports = plugin.defineWindow((ctx) => {
             state.comparison = undefined;
             state.live = false;
             state.error = "";
+            state.device = undefined;
         }
         if (!ok) {
             state.ready = false;
@@ -132,6 +133,7 @@ module.exports = plugin.defineWindow((ctx) => {
             if (message.requestId) {
                 const request = agentRequests.get(message.requestId);
                 if (!request || request.sessionId !== state.sessionId) continue;
+                if (message.result?.device) state.device = message.result.device;
                 settleAgentRequest(message.requestId,
                     message.error ? Error(String(message.error)) : null, message.result ?? {});
                 changed.Fire();
@@ -181,6 +183,7 @@ module.exports = plugin.defineWindow((ctx) => {
             state.live = !message.busy && !message.error;
             state.busy = !!message.busy;
             state.metrics = message.metrics;
+            if (message.device) state.device = message.device;
             state.error = message.error || "";
             changed.Fire();
         }
@@ -301,6 +304,7 @@ module.exports = plugin.defineWindow((ctx) => {
             installing: false, installCancelling: false, installJob: "", cancelled: false, installGeneration: 0,
             browserInstalled: null, browserInstalling: false, browserCancelling: false, browserJob: "", browserCancelled: false, browserGeneration: 0, browserJobView: null, rpc: false,
             simulatorJobView: null,
+            device: undefined,
             ready: false, busy: false, testing: false, error: "",
         };
         panels.set(sessionId, state);
@@ -379,11 +383,11 @@ module.exports = plugin.defineWindow((ctx) => {
                 const inventory = await rpc("simulators");
                 const configured = inventory.devices?.find(device =>
                     device.udid.toUpperCase() === String(inventory.configured).toUpperCase());
-                if (!configured) throw Error("No Device Lab Simulator is configured. Open Device Lab and choose Set up iOS first.");
+                if (!configured) throw Error("No Device Lab Simulator is configured. Open Device Lab and create or choose an iOS Simulator first.");
                 config.simulator = configured.udid;
             }
         } else if (config.simulator) {
-            throw Error("A Simulator UDID applies only to Apple Simulator mode.");
+            throw Error("A Simulator UDID applies only to iOS Simulator mode.");
         }
         const state = panels.get(sessionId);
         if (agentRequestPending(sessionId) || state?.busy || state?.testing
@@ -416,6 +420,12 @@ module.exports = plugin.defineWindow((ctx) => {
             browserInstalled: state?.browserInstalled ?? null,
             browserJob: jobStatus(state?.browserJobView), simulatorJob: jobStatus(state?.simulatorJobView),
             simulators: state?.simulators ?? [], deviceTypes: state?.deviceTypes ?? [],
+            device: state?.device ? {
+                ...state.device,
+                notch: { ...state.device.notch },
+                safeArea: { ...state.device.safeArea },
+                points: state.device.points ? { ...state.device.points } : undefined,
+            } : null,
             metrics: state?.metrics, comparison: state?.comparison,
             back: !!state?.back, forward: !!state?.forward, generation: state?.generation ?? 0,
         };
@@ -473,7 +483,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 || state.browserInstalling || state.browserCancelling)
                 throw Error("Wait for the current Device Lab setup to finish before changing settings.");
             if (args.setting === "simulator" && state.config.mode !== "ios")
-                throw Error("Switch to Apple Simulator mode before selecting a Simulator.");
+                throw Error("Switch to iOS Simulator mode before selecting a Simulator.");
             const iosDefaults = { device: "mini", cpu: 1, network: "native", landscape: false };
             if (state.config.mode === "ios" && Object.hasOwn(iosDefaults, args.setting)
                 && args.value !== iosDefaults[args.setting])
@@ -500,7 +510,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 throw Error("iOS setup requires an Apple deviceType identifier.");
             if (typeof args.download !== "boolean")
                 throw Error("iOS setup requires an explicit download boolean; true needs your approval.");
-            if (state.config.mode !== "ios") throw Error("Switch to Apple Simulator mode before iOS setup.");
+            if (state.config.mode !== "ios") throw Error("Switch to iOS Simulator mode before iOS setup.");
             assertSetupIdle(sessionId, state);
             task.spawn(() => setupIOS(state, {
                 ...agentIdentity(sessionId, context), deviceType: args.deviceType, download: args.download,
@@ -566,7 +576,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     ctx.AddMcpTool({
         name: "device_lab_open",
-        description: "Open the visible Device Lab panel for this session and load a URL. Resolves after the first frame is visible. Use rune_device_lab_action to drive that same panel. Never downloads Chromium or an iOS runtime; Apple Simulator uses the configured device unless a UDID is supplied.",
+        description: "Open the visible Device Lab panel for this session and load a URL. Resolves after the first frame is visible. Use rune_device_lab_action to drive that same panel. 'emulate' uses Chromium; 'ios' uses real Safari in Apple's Simulator and reuses the configured Simulator unless a UDID is supplied. Never downloads Chromium or an iOS runtime.",
         inputSchema: {
             type: "object",
             properties: {
@@ -585,7 +595,7 @@ module.exports = plugin.defineWindow((ctx) => {
     });
     ctx.AddMcpTool({
         name: "device_lab_action",
-        description: "Drive the visible Device Lab panel opened by rune_device_lab_open. Preview actions: frame, tap, text, key, scroll, back, forward, reload, benchmark, screenshot, show. Native actions: status, configure, setup_chromium, cancel_chromium_setup, setup_ios, cancel_ios_setup, close. Frame image=true returns evidence as an MCP image; screenshot returns a PNG and its Downloads name. Setup starts a background job; poll status for progress. Download=true requires explicit user approval and host permission. Safari input stays in Apple Simulator.",
+        description: "Drive the visible Device Lab panel opened by rune_device_lab_open. Preview actions: frame, tap, text, key, scroll, back, forward, reload, benchmark, screenshot, show. Native actions: status, configure, setup_chromium, cancel_chromium_setup, setup_ios, cancel_ios_setup, close. frame/status/screenshot return device {name,width,height,notch,safeArea}; tap coordinates use the frame's coordinate space, so keep UI clear of the notch and safe-area insets. Frame image=true returns evidence as an MCP image; screenshot returns a PNG and its Downloads name. setup_ios creates or reuses a Simulator for its deviceType. Setup starts a background job; poll status for progress. Download=true requires explicit user approval and host permission. Safari input stays in Apple Simulator.",
         inputSchema: {
             type: "object",
             properties: {
@@ -875,7 +885,34 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
-    async function setupIOS(state, agent = null) {
+    async function createSimulator(state) {
+        if (state.installing || state.installCancelling || state.busy || state.testing)
+            return;
+        try {
+            if (!state.deviceTypes.length && !await refreshSimulators(state)) return;
+            const installed = new Set(state.simulators
+                .filter(device => device.name.startsWith("Device Lab — "))
+                .map(device => device.deviceTypeIdentifier));
+            const deviceType = await Dialog.SelectAsync({
+                title: "Create a Simulator",
+                body: "Choose an iOS model. A model that is already set up is reused instead of duplicated. A missing iOS runtime is a large Apple download and asks first.",
+                options: state.deviceTypes.map(type => ({
+                    value: type.identifier,
+                    label: `${type.name}${installed.has(type.identifier) ? " · already set up" : ""}`,
+                })),
+                placeholder: "Search models",
+            });
+            if (!deviceType) return;
+            await setupIOS(state, null, deviceType);
+        } catch (error) {
+            if (panels.get(state.sessionId) === state) {
+                state.error = error.message || String(error);
+                changed.Fire();
+            }
+        }
+    }
+
+    async function setupIOS(state, agent = null, chosenType = "") {
         if (state.installing || state.installCancelling) return;
         const generation = ++state.installGeneration;
         state.installing = true;
@@ -893,7 +930,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const current = () => generation === state.installGeneration && panels.get(state.sessionId) === state;
         try {
             if (!await refreshSimulators(state, generation) || state.cancelled || !current()) return;
-            const deviceType = agent ? agent.deviceType : await Dialog.SelectAsync({
+            const deviceType = agent ? agent.deviceType : chosenType || await Dialog.SelectAsync({
                 title: "Choose an iOS Simulator model",
                 body: "Device Lab can create any model supported by Apple’s iOS runtimes.",
                 options: state.deviceTypes.map(type => ({ value: type.identifier, label: type.name })),
@@ -902,10 +939,14 @@ module.exports = plugin.defineWindow((ctx) => {
             if (!deviceType || state.cancelled || !current()) return;
             const type = state.deviceTypes.find(item => item.identifier === deviceType);
             if (!agent) {
+                const existing = state.simulators.find(device => device.name.startsWith("Device Lab — ")
+                    && device.deviceTypeIdentifier === deviceType);
                 const approved = await Dialog.ConfirmAsync({
-                    title: `Set up ${type?.name ?? "Simulator"}?`,
-                    body: "Device Lab will create and select this Simulator. If no compatible runtime is installed, Apple’s large iOS runtime will be downloaded.",
-                    confirmLabel: "Set up iOS",
+                    title: existing ? `Use ${type?.name ?? "Simulator"}?` : `Create ${type?.name ?? "Simulator"}?`,
+                    body: existing
+                        ? "This model is already set up. Device Lab will select the existing Simulator instead of creating another one."
+                        : "Device Lab will create and select this Simulator. If no compatible runtime is installed, Apple’s large iOS runtime will be downloaded.",
+                    confirmLabel: existing ? "Use Simulator" : "Create Simulator",
                 });
                 if (!approved || state.cancelled || !current()) return;
             }
@@ -981,8 +1022,18 @@ module.exports = plugin.defineWindow((ctx) => {
         if (state.busy || state.testing || state.installing || state.installCancelling
             || state.browserInstalling || state.browserCancelling || config[key] === value) return;
         config[key] = value;
+        if (key === "mode") {
+            state.device = undefined;
+            state.metrics = undefined;
+            state.comparison = undefined;
+            state.live = false;
+            state.back = false;
+            state.forward = false;
+        }
+        if (key === "simulator") state.device = undefined;
         if (key === "simulator") {
             changed.Fire();
+            if (!value) return;
             task.spawn(async () => {
                 const current = () => panels.get(state.sessionId) === state && config.mode === "ios"
                     && config.simulator === value && !state.busy && !state.testing
@@ -1022,7 +1073,10 @@ module.exports = plugin.defineWindow((ctx) => {
                 }
                 if (panels.get(state.sessionId) === state && config.mode === "ios"
                     && !state.busy && !state.testing && !state.installing && !state.installCancelling
-                    && !state.browserInstalling && !state.browserCancelling && state.ready && config.url) send(state, true);
+                    && !state.browserInstalling && !state.browserCancelling && state.ready && config.url
+                    && config.simulator) send(state, true);
+                else if (panels.get(state.sessionId) === state && state.ready) send(state, false);
+                else changed.Fire();
             });
             return;
         }
@@ -1030,10 +1084,75 @@ module.exports = plugin.defineWindow((ctx) => {
         else changed.Fire();
     }
 
+    function simulatorLabel(device) {
+        const name = String(device.name ?? "");
+        const clean = name.startsWith("Device Lab — ")
+            ? `${name.slice("Device Lab — ".length)} (Device Lab)` : name;
+        return device.runtimeName ? `${clean} · ${device.runtimeName}` : clean;
+    }
+
+    function notchName(kind) {
+        return { notch: "notch", "dynamic-island": "Dynamic Island", "punch-hole": "punch-hole" }[kind] ?? "";
+    }
+
+    function modeLine(state) {
+        const config = state.config;
+        if (config.mode === "ios") {
+            const selected = state.simulators.find(device =>
+                device.udid.toUpperCase() === String(config.simulator).toUpperCase());
+            if (!selected) return state.simulators.length
+                ? { text: "Real Safari · choose an installed Simulator", help: "Pick an installed iOS Simulator, or create one for another model." }
+                : { text: "Real Safari · no Simulator installed", help: "Create a Simulator to use real Safari. A compatible runtime is reused; a missing runtime asks before downloading." };
+            const kind = state.device?.notch?.kind ?? "";
+            return {
+                text: `Real Safari · ${selected.name.replace(/^Device Lab — /, "")} · ${selected.runtimeName}${kind && kind !== "none" ? ` · ${notchName(kind)}` : ""}`,
+                help: state.device?.safeArea
+                    ? `The cutout covers the top ${Math.round(state.device.safeArea.top)} pixels of the ${state.device.width}×${state.device.height} screenshot. Tap the preview to use the Simulator app.`
+                    : "This panel mirrors Safari live. Tap the preview to type or use gestures in the Simulator app.",
+            };
+        }
+        const preset = devices.find(item => item.value === config.device) ?? devices[0];
+        const device = state.device;
+        const size = device ? `${device.width}×${device.height}` : "";
+        const kind = device?.notch?.kind;
+        return {
+            text: `Chromium · ${preset.label}${size ? ` · ${size}` : ""}${kind ? ` · ${notchName(kind)}` : ""}`,
+            help: kind && kind !== "none" && device?.safeArea?.top > 0
+                ? `The ${notchName(kind)} covers the top ${Math.round(device.safeArea.top)} px. Keep controls below it.`
+                : "Throttled Chromium preview with device presets and performance metrics.",
+        };
+    }
+
+    function simulatorPicker(state, view, disabled) {
+        if (!state.simulators.length) {
+            return ui.button({
+                key: "device-lab-create-simulator", text: "Create Simulator…", icon: "plus", size: "small",
+                variant: "outline", disabled,
+                help: "Create a Simulator for real Safari. A compatible runtime is reused; a missing runtime asks before downloading.",
+                onPress: view.Handler(() => createSimulator(state)),
+            });
+        }
+        return ui.select({
+            key: "device-lab-ios-device", label: "Simulator", value: state.config.simulator || "",
+            options: [
+                { value: "", label: "Choose Simulator" },
+                ...state.simulators.map(device => ({ value: device.udid, label: simulatorLabel(device) })),
+                { value: "__create", label: "Create Simulator…" },
+            ],
+            disabled, grow: 1, minW: 150, maxW: 280,
+            help: "Installed iOS Simulators. Create adds a model; a model already set up is reused, not duplicated.",
+            onChange: view.Handler(event => event.value === "__create"
+                ? createSimulator(state)
+                : changeConfig(state, "simulator", event.value)),
+        });
+    }
+
     function toolbar(view, state, width) {
         const config = state.config;
-        const locked = !state.ready || state.busy || state.testing || state.installing || state.browserInstalling;
         const ios = config.mode === "ios";
+        const locked = !state.ready || state.busy || state.testing || state.installing || state.browserInstalling;
+        const settingLocked = !!(state.busy || state.testing || state.installing || state.installCancelling
+            || state.browserInstalling || state.browserCancelling);
         const command = action => Embeds.PostMessage(state.embed, { action });
         const icon = (name, label, action, pressed = false, disabled = locked) => ui.iconButton({
             key: name, icon: name, label, help: label, pressed, disabled,
@@ -1044,12 +1163,11 @@ module.exports = plugin.defineWindow((ctx) => {
             changeConfig(state, key, value);
         }
         function select(key) {
-            const unavailable = ios && key !== "device";
             return ui.select({
                 key: `device-lab-${key}`, ...menus[key], value: String(config[key]),
-                disabled: !!(state.busy || state.testing || state.installing || state.browserInstalling || unavailable), minW: 0,
+                disabled: settingLocked, minW: 0,
                 w: { device: 132, cpu: 86, network: 116 }[key],
-                help: unavailable ? "Applies to Device emulation, not Apple Simulator" : {
+                help: {
                     device: "Change emulated device and reload",
                     cpu: "CPU slowdown · 1× is normal speed",
                     network: "Network · 4G limits downloads to 4 Mbps and uploads to 1 Mbps",
@@ -1064,71 +1182,77 @@ module.exports = plugin.defineWindow((ctx) => {
             config.url = address;
             send(state, true);
         }
-        const frame = [
-            ...(!ios ? [icon("outline-rotate-clockwise", "Rotate device and reload", () => change("landscape", !config.landscape))] : []),
-            icon(config.bare ? "collapse" : "expand", config.bare ? "Show frame" : "Hide frame",
-                () => change("bare", !config.bare)),
+        const modeButtons = [
+            ui.button({
+                key: "device-lab-emulate", text: "Emulate", size: "small",
+                variant: ios ? "ghost" : "contrast", pressed: !ios, disabled: settingLocked,
+                help: "Chromium preview with device presets, CPU and network throttling",
+                onPress: view.Handler(() => change("mode", "emulate")),
+            }),
+            ui.button({
+                key: "device-lab-mode", text: "iOS Simulator",
+                label: ios ? "iOS Simulator, selected" : "iOS Simulator",
+                size: "small", variant: ios ? "contrast" : "ghost", pressed: ios, disabled: settingLocked,
+                help: "Real Safari in Apple's iOS Simulator",
+                onPress: view.Handler(() => change("mode", "ios")),
+            }),
         ];
-        const address = [
+        const line = modeLine(state);
+        const header = ui.row({ w: "full", minW: 0, align: "center", gap: 6, wrap: true }, [
+            ...modeButtons,
+            ui.badge({ text: ios ? "Real Safari" : "Chromium", variant: ios ? "accent" : "subtle" }),
+            ui.text(state.live ? "Live" : state.busy ? "Loading…" : state.ready ? "" : "Connecting…",
+                { size: 11, color: "text-weak", grow: 1, minW: 0, textAlign: "end" }),
+        ]);
+        const addressRow = ui.row({ w: "full", minW: 0, align: "center", gap: 4, wrap: true }, [
             ...(!ios ? [
                 icon("arrow-left", "Back", () => command("back"), false, locked || !state.back),
                 icon("arrow-right", "Forward", () => command("forward"), false, locked || !state.forward),
             ] : []),
             ui.field({
                 key: "address", editor: state.editor, label: "Page address", placeholder: "Enter a URL",
-                icon: "globe", grow: 1, minW: 0, disabled: locked, onSubmit: view.Handler(open),
+                icon: "globe", grow: 1, minW: 140, disabled: locked, onSubmit: view.Handler(open),
             }),
             state.busy ? ui.loader({ size: 16 }) : icon("refresh",
                 config.url ? "Reload address" : "Open address", open),
             icon("download", "Save PNG to Downloads", () => command("screenshot"), false, locked || !state.live),
+        ]);
+        const frame = [
+            ...(!ios ? [icon("outline-rotate-clockwise", "Rotate device and reload",
+                () => change("landscape", !config.landscape), false, settingLocked)] : []),
+            icon(config.bare ? "expand" : "collapse", config.bare ? "Show device frame" : "Hide device frame",
+                () => change("bare", !config.bare), false, settingLocked),
         ];
-        const device = ios ? (state.simulators.length ? ui.select({
-            key: "device-lab-ios-device", label: "Simulator", value: config.simulator,
-            options: [{ value: "", label: "Choose Simulator" }, ...state.simulators.map(item => ({ value: item.udid, label: item.name }))],
-            disabled: !!(state.busy || state.testing || state.installing || state.browserInstalling), minW: 0, w: 156,
-            help: "Choose any installed iOS Simulator and reload",
-            onChange: view.Handler(event => change("simulator", event.value)),
-        }) : ui.text("No Simulator set up", {
-            key: "device-lab-ios-device", size: 12, w: 132, truncate: true,
-            help: "Use Set up iOS to choose a model",
-        })) : select("device");
-        const mode = ui.button({
-            key: "device-lab-mode", text: "Apple Simulator", label: ios ? "Apple Simulator, selected" : "Apple Simulator",
-            size: "small", variant: ios ? "contrast" : "ghost", pressed: ios,
-            disabled: !!(state.busy || state.testing || state.installing || state.browserInstalling),
-            help: ios ? "Leave Apple Simulator and return to Device emulation"
-                : "Optional real Safari on any iOS Simulator model",
-            onPress: view.Handler(() => change("mode", ios ? "emulate" : "ios")),
-        });
-        const limits = [select("cpu"), select("network"),
-            ...(!ios && state.browserInstalled === false ? [ui.button({
+        const device = ios ? simulatorPicker(state, view, settingLocked) : select("device");
+        const extra = ios ? [
+            ui.button({
+                key: "device-lab-open-simulator", text: "Show in Simulator", icon: "window-cursor",
+                size: "small", variant: "ghost", disabled: locked || !state.live,
+                help: "Open Apple's Simulator app to type or use gestures. This panel already mirrors the same Safari.",
+                onPress: view.Handler(() => command("show")),
+            }),
+            ...(state.installing ? [ui.button({
+                key: "device-lab-cancel-ios", text: "Cancel setup", size: "small", variant: "ghost",
+                disabled: state.installCancelling,
+                help: "Cancel the running Simulator installation",
+                onPress: view.Handler(() => cancelIOS(state)),
+            })] : []),
+        ] : [
+            select("cpu"), select("network"),
+            ...(state.browserInstalled === false ? [ui.button({
                 key: "device-lab-setup-browser",
                 text: state.browserInstalling ? "Cancel Chromium setup" : "Set up Chromium",
                 size: "small", variant: "ghost", disabled: !!(state.busy || state.testing || state.browserCancelling),
                 help: state.browserInstalling ? "Cancel the running Chromium download" : "Approve the Playwright Chromium download for Device emulation",
                 onPress: view.Handler(() => state.browserInstalling ? cancelBrowserSetup(state) : setupBrowser(state)),
             })] : []),
-            ...(ios ? [
-            ui.button({
-                key: "device-lab-setup-ios", text: state.installing ? "Cancel iOS setup" : "Set up iOS",
-                size: "small", variant: "ghost", disabled: !!(state.busy || state.testing || state.installCancelling),
-                help: state.installing ? "Cancel the running Simulator installation" : "Choose a model and install its runtime if needed",
-                onPress: view.Handler(() => state.installing ? cancelIOS(state) : setupIOS(state)),
-            }),
-            ui.button({
-                key: "device-lab-open-simulator", text: "Open Simulator", size: "small", variant: "ghost",
-                disabled: locked || !state.live,
-                help: "Interact with Safari in Apple’s Simulator",
-                onPress: view.Handler(() => command("show")),
-            }),
-        ] : [])];
-        const row = children => ui.row({ w: "full", minW: 0, align: "center", gap: 4 }, children);
-        const rows = width >= 1000 ? [row([...address, device, mode, ...frame, ...limits])]
-            : width >= 700 ? [row(address), row([device, mode, ...frame, ...limits])]
-            : width >= 450 ? [row(address), row([device, mode, ...frame]), row(limits)]
-            : width >= 370 ? [row([...address, ...frame]), row([device, mode]), row(limits)]
-            : [row(address), row([device, mode]), row(frame), row(limits)];
-        return ui.col({ w: "full", px: 10, py: 8, gap: 6 }, rows);
+        ];
+        const optionsRow = ui.row({ w: "full", minW: 0, align: "center", gap: 6, wrap: true },
+            [device, ...frame, ...extra]);
+        const info = ui.text(line.text, {
+            size: 11, color: "text-weak", wrap: true, maxLines: 2, help: line.help, selectable: true,
+        });
+        return ui.col({ w: "full", px: 10, py: 8, gap: 6 }, [header, addressRow, optionsRow, info]);
     }
 
     function footer(view, state, width) {

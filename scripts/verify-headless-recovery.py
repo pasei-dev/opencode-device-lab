@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise Device Lab's live headless optional-iOS error and recovery flow."""
+"""Exercise Device Lab's live headless optional-iOS empty state and recovery flow."""
 
 import argparse
 import base64
@@ -30,12 +30,10 @@ ENGINE_FILES = (
     "Contents/Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework",
     "Contents/Frameworks/Chromium Embedded Framework.framework/Libraries/libcef_sandbox.dylib",
 )
-OPTIONAL_IOS_ERROR = (
-    "Apple Simulator is optional. Choose Set up iOS in Device Lab or ask the agent "
-    "to install a Simulator. Device emulation needs no iOS download."
-)
-IOS_EMPTY_LABEL = "No Simulator set up"
-IOS_SETUP_LABEL = "Set up iOS"
+IOS_EMPTY_TEXT = "Real Safari · no Simulator installed"
+IOS_CREATE_LABEL = "Create Simulator…"
+IOS_MODE_LABEL = "iOS Simulator"
+IOS_MODE_SELECTED = "iOS Simulator, selected"
 METRIC_KEYS = ("ttfb", "fcp", "lcp", "load", "cls", "overflow")
 METRIC_VALUE = re.compile(
     r"^(?:\d+(?:\.\d+)?\s*(?:ms|s|px)|-?\d+(?:\.\d+)?)$"
@@ -50,6 +48,8 @@ SOURCE_FILES = (
     "observe.js",
     "benchmark.js",
     "ios.js",
+    "devices.js",
+    "simulator-app.js",
     "package.json",
     "package-lock.json",
 )
@@ -1000,17 +1000,14 @@ class Verifier:
 
     def ios_ready(self, response):
         mode = self.element(response, "device-lab-mode")
-        device = self.element(response, "device-lab-ios-device")
-        setup = self.element(response, "device-lab-setup-ios")
+        create = self.element(response, "device-lab-create-simulator")
         return bool(
             self.element(response, "plugin-device-lab-simulation")
-            and OPTIONAL_IOS_ERROR in self.texts(response)
-            and device
-            and device.get("text") == IOS_EMPTY_LABEL
-            and setup
-            and setup.get("label") == IOS_SETUP_LABEL
+            and IOS_EMPTY_TEXT in self.texts(response)
+            and create
+            and create.get("label") == IOS_CREATE_LABEL
             and mode
-            and mode.get("label") == "Apple Simulator, selected"
+            and mode.get("label") == IOS_MODE_SELECTED
             and self.mode_enabled(response)
         )
 
@@ -1019,7 +1016,7 @@ class Verifier:
         return bool(
             self.metrics_ready(response)
             and mode
-            and mode.get("label") == "Apple Simulator"
+            and mode.get("label") == IOS_MODE_LABEL
             and self.mode_enabled(response)
         )
 
@@ -1087,6 +1084,36 @@ class Verifier:
             and path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"),
             f"inspector did not capture {name} PNG",
         )
+
+    def read_simulator_calls(self):
+        if not self.simctl_log.exists():
+            return []
+        return self.simctl_log.read_text(encoding="utf-8").splitlines()
+
+    def probe_simulator_inventory(self):
+        probe = self.run_dir / "probe-simulator-inventory.mjs"
+        probe.write_text(
+            "import { simulatorInventory } from "
+            + json.dumps(str(self.project_root / "simulator.js"))
+            + ";\n"
+            "const inventory = await simulatorInventory();\n"
+            "if (inventory.devices.length || inventory.deviceTypes.length)\n"
+            "    throw Error('the scratch xcrun fake returned a non-empty inventory');\n",
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [shutil.which("node"), str(probe)],
+            env=self.environment(),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if result.returncode != 0:
+            raise VerificationError(
+                "scratch Simulator inventory probe failed: "
+                + one_line(result.stderr or result.stdout)
+            )
+        return self.read_simulator_calls()
 
     def toolbar_geometry(self, response, width):
         tree = response["result"]["tree"]
@@ -1185,8 +1212,8 @@ class Verifier:
             "initial_mode_enabled",
             self.mode_enabled(ready)
             and bool(initial_mode)
-            and initial_mode.get("label") == "Apple Simulator",
-            "initial Apple Simulator mode button is not enabled",
+            and initial_mode.get("label") == IOS_MODE_LABEL,
+            "initial iOS Simulator mode button is not enabled",
         )
         # Native metrics can arrive one presentation frame before the embed image.
         time.sleep(1.0)
@@ -1194,47 +1221,40 @@ class Verifier:
         self.snap("emulation")
 
         self.fresh_action("device-lab-mode", "click", "click-ios-mode")
-        ios = self.wait_for(self.ios_ready, "ios-error-tree", timeout=30)
-        self.check_device_warnings(ios, "ios-error")
+        ios = self.wait_for(self.ios_ready, "ios-empty-tree", timeout=30)
+        self.check_device_warnings(ios, "ios-empty")
         mode = self.element(ios, "device-lab-mode")
-        device = self.element(ios, "device-lab-ios-device")
-        setup = self.element(ios, "device-lab-setup-ios")
+        create = self.element(ios, "device-lab-create-simulator")
         self.record_check(
-            "exact_optional_ios_error",
-            OPTIONAL_IOS_ERROR in self.texts(ios),
-            "exact optional-iOS error is absent",
+            "ios_empty_hint",
+            IOS_EMPTY_TEXT in self.texts(ios),
+            "empty-Simulator hint is absent",
         )
         self.record_check(
-            "ios_empty_setup_controls",
-            bool(
-                device
-                and device.get("text") == IOS_EMPTY_LABEL
-                and setup
-                and setup.get("label") == IOS_SETUP_LABEL
-            ),
-            "empty Simulator label or Set up iOS button is absent",
+            "ios_empty_create_control",
+            bool(create and create.get("label") == IOS_CREATE_LABEL),
+            "Create Simulator control is absent",
         )
         self.record_check(
             "ios_mode_enabled_selected",
             self.mode_enabled(ios)
             and bool(mode)
-            and mode.get("label") == "Apple Simulator, selected",
-            "selected Apple Simulator mode button is not enabled",
+            and mode.get("label") == IOS_MODE_SELECTED,
+            "selected iOS Simulator mode button is not enabled",
         )
         save_json(
-            self.artifacts / "ios-error-evidence.json",
+            self.artifacts / "ios-empty-evidence.json",
             {
-                "exact_error": OPTIONAL_IOS_ERROR,
-                "exact_error_element_count": self.texts(ios).count(OPTIONAL_IOS_ERROR),
-                "device": device,
-                "setup": setup,
+                "hint": IOS_EMPTY_TEXT,
+                "hint_element_count": self.texts(ios).count(IOS_EMPTY_TEXT),
+                "create": create,
                 "mode": mode,
                 "metrics": self.metrics_evidence(ios),
             },
         )
-        self.snap("ios-error")
+        self.snap("ios-empty")
 
-        self.fresh_action("device-lab-mode", "click", "click-recovery-mode")
+        self.fresh_action("device-lab-emulate", "click", "click-recovery-mode")
         recovered = self.wait_for(
             self.recovered_ready, "emulation-recovered-tree", timeout=90
         )
@@ -1249,8 +1269,8 @@ class Verifier:
             "recovered_mode_label",
             self.mode_enabled(recovered)
             and bool(recovered_mode)
-            and recovered_mode.get("label") == "Apple Simulator",
-            "recovered Apple Simulator mode label is incorrect",
+            and recovered_mode.get("label") == IOS_MODE_LABEL,
+            "recovered iOS Simulator mode label is incorrect",
         )
         save_json(
             self.artifacts / "recovered-metrics.json", self.metrics_evidence(recovered)
@@ -1267,11 +1287,13 @@ class Verifier:
             fixture_loads >= 2,
             "fixture was not loaded for both emulation runs",
         )
-        simulator_calls = (
-            self.simctl_log.read_text(encoding="utf-8").splitlines()
-            if self.simctl_log.exists()
-            else []
+        ui_simulator_calls = self.read_simulator_calls()
+        self.record_check(
+            "simulator_ui_unchanged",
+            not ui_simulator_calls,
+            f"the empty-Simulator panel flow ran Simulator commands: {ui_simulator_calls}",
         )
+        simulator_calls = self.probe_simulator_inventory()
         allowed_simulator_calls = {
             "simctl list devices available --json",
             "simctl list runtimes --json",
@@ -1279,12 +1301,13 @@ class Verifier:
         }
         self.record_check(
             "simulator_inventory_isolated",
-            len(simulator_calls) >= 3
-            and all(call in allowed_simulator_calls for call in simulator_calls),
+            len(simulator_calls) == 3
+            and set(simulator_calls) == allowed_simulator_calls,
             f"unexpected Simulator commands: {simulator_calls}",
         )
         save_json(
-            self.artifacts / "simulator-calls.json", {"calls": simulator_calls}
+            self.artifacts / "simulator-calls.json",
+            {"ui": ui_simulator_calls, "probe": simulator_calls},
         )
         self.record_check(
             "pristine_sources_unchanged",
@@ -1600,7 +1623,7 @@ class Verifier:
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description=(
-            "Verify Device Lab emulation -> optional-iOS error -> emulation recovery "
+            "Verify Device Lab emulation -> optional-iOS empty state -> emulation recovery "
             "in a real isolated headless Rune/OpenCode session."
         ),
         epilog="""Preconditions:
@@ -1641,7 +1664,7 @@ Artifacts:
   A unique run directory is created under --scratch-root (or the system temp directory).
   The script-owned engine/CEF copy is removed after an otherwise clean cleanup and
   preserved for diagnosis after a failure. RPC trees, JSON evidence, logs, fixture
-  requests, and emulation/ios-error PNGs are preserved on pass and failure.
+  requests, and emulation/ios-empty PNGs are preserved on pass and failure.
   The final marker is:
     HEADLESS_RECOVERY_OK <artifact-dir>
     HEADLESS_RECOVERY_FAILED <artifact-dir>: <reason> (stderr)

@@ -20,7 +20,7 @@ SPEC.loader.exec_module(verifier)
 
 class ResponseParserTests(unittest.TestCase):
     def test_waits_for_complete_multibyte_character_and_line(self):
-        text = "No Simulator set up · Set up iOS"
+        text = "Real Safari · no Simulator installed"
         encoded = (
             json.dumps(
                 {"jsonrpc": "2.0", "id": 7, "result": {"text": text}},
@@ -63,35 +63,27 @@ class ResponseParserTests(unittest.TestCase):
 
 
 class IOSControlTests(unittest.TestCase):
-    def response(self, include_setup=True):
+    def response(self, include_create=True):
         elements = [
             {"key": "plugin-device-lab-simulation"},
-            {"key": "device-lab-ios-device", "text": "No Simulator set up"},
+            {"key": "device-lab-ios-device", "text": "Real Safari · no Simulator installed"},
             {
                 "key": "device-lab-mode",
-                "label": "Apple Simulator, selected",
+                "label": "iOS Simulator, selected",
                 "focusable": True,
             },
-            {
-                "key": "guidance",
-                "text": (
-                    "Apple Simulator is optional. Choose Set up iOS in Device Lab or "
-                    "ask the agent to install a Simulator. Device emulation needs no "
-                    "iOS download."
-                ),
-            },
         ]
-        if include_setup:
-            elements.append({"key": "device-lab-setup-ios", "label": "Set up iOS"})
+        if include_create:
+            elements.append({"key": "device-lab-create-simulator", "label": "Create Simulator…"})
         return {"result": {"tree": {"elements": elements}}}
 
     def test_accepts_empty_inventory_controls_and_exact_guidance(self):
         instance = object.__new__(verifier.Verifier)
         self.assertTrue(instance.ios_ready(self.response()))
 
-    def test_requires_the_setup_control(self):
+    def test_requires_the_create_control(self):
         instance = object.__new__(verifier.Verifier)
-        self.assertFalse(instance.ios_ready(self.response(include_setup=False)))
+        self.assertFalse(instance.ios_ready(self.response(include_create=False)))
 
 
 class SimulatorFakeTests(unittest.TestCase):
