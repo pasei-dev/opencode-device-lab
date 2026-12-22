@@ -51,7 +51,7 @@ const page = createServer((request, response) => {
     response.end(`
         <meta name="viewport" content="width=device-width">
         <style>html,body{margin:0;min-height:100%;background:white}h1{color:#174a7c}</style>
-        <h1>Device Lab loading</h1><p>Safari on iPhone 13 mini</p>
+        <h1>Device Lab loading</h1><p>Safari in Apple Simulator</p>
         <script src="/slow.js"></script>
     `);
 });
@@ -68,13 +68,15 @@ try {
             setTimeout(() => reject(Error("No Safari request within 30 seconds.")), 30000).unref();
         }),
     ]);
-    assert.match(incoming.headers["user-agent"], /iPhone.*Safari/);
+    assert.match(incoming.headers["user-agent"], /Safari/);
     assert.equal(slowRequested, true, "Safari did not request the delayed load fixture.");
     const image = await safari.frame();
     assert.equal(image.readUInt32BE(0), 0x89504e47);
     const width = image.readUInt32BE(16);
     const height = image.readUInt32BE(20);
-    assert.ok(width > 900 && height > width);
+    assert.equal(safari.width, width);
+    assert.equal(safari.height, height);
+    assert.ok(width > 0 && height > 0);
     await assertRedCenter(image);
     console.log(`Safari waited for the delayed load event and rendered its red background. PNG: ${width} × ${height}.`);
 } finally {

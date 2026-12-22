@@ -47,7 +47,7 @@ test("isolated mobile runs measure a real page and reject foreign origins", { ti
     assert.equal((await post(data, "https://example.org")).status, 403);
     assert.equal((await post({ ...data, url: "file:///example" })).status, 400);
     const invalidIOS = await post({
-        ...data, panel: crypto.randomUUID(), mode: "ios", device: "pixel", cpu: 1, network: "native",
+        ...data, panel: crypto.randomUUID(), mode: "ios", device: "mini", cpu: 4, network: "native",
     });
     assert.equal(invalidIOS.status, 400);
     assert.match((await invalidIOS.json()).error, /Choose Device emulation/);

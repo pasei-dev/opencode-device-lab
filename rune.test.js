@@ -1,0 +1,467 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { runInNewContext } from "node:vm";
+
+const source = readFileSync(new URL("./rune/init.js", import.meta.url), "utf8");
+const origin = "http://127.0.0.1:32123/";
+const sessionId = "session-fixture";
+const url = "https://example.test/";
+const iosDeviceType = "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro";
+
+function deferred() {
+    let resolve;
+    let reject;
+    const promise = new Promise((resolvePromise, rejectPromise) => {
+        resolve = resolvePromise;
+        reject = rejectPromise;
+    });
+    return { promise, resolve, reject };
+}
+
+function find(predicate, node) {
+    if (!node || typeof node !== "object") return undefined;
+    if (predicate(node)) return node;
+    for (const arg of node.args ?? []) {
+        if (!Array.isArray(arg)) continue;
+        for (const child of arg) {
+            const match = find(predicate, child);
+            if (match) return match;
+        }
+    }
+    return undefined;
+}
+
+function control(tree, key) {
+    return find(node => node.name === "button" && node.args[0]?.key === key, tree)?.args[0];
+}
+
+function createHarness(options = {}) {
+    const ui = new Proxy({}, {
+        get: (_, name) => (...args) => ({ name, args }),
+    });
+    const calls = [];
+    const embeds = [];
+    const messages = [];
+    const confirmations = [];
+    const selections = [];
+    const spawnCalls = [];
+    const waits = [];
+    const spawned = [];
+    const opened = [];
+    const closed = [];
+    const toasts = [];
+    let panel;
+    let command;
+    let messageHandler;
+    let signalVersion = 0;
+    let signalReads = 0;
+
+    function respond(method, input) {
+        if (Object.hasOwn(options.responses ?? {}, method)) {
+            const response = options.responses[method];
+            return typeof response === "function" ? response(input) : response;
+        }
+        if (method === "companionStart") return { origin };
+        if (method === "browserStatus") return { installed: false };
+        if (method === "simulators") return { devices: [], deviceTypes: [], configured: "" };
+        if (["companionStop", "cancelBrowserInstall", "cancelSimulatorInstall"].includes(method)) return {};
+        throw Error(`Unexpected RPC: ${method}`);
+    }
+
+    const services = {
+        App: { Arg: () => options.pluginDir ?? "" },
+        Dialog: {
+            ConfirmAsync(settings) {
+                confirmations.push(settings);
+                const answer = typeof options.confirm === "function"
+                    ? options.confirm(settings, confirmations.length)
+                    : options.confirm ?? false;
+                return Promise.resolve(answer);
+            },
+            SelectAsync(settings) {
+                selections.push(settings);
+                const answer = typeof options.select === "function"
+                    ? options.select(settings, selections.length)
+                    : options.select;
+                return Promise.resolve(answer);
+            },
+        },
+        Embeds: {
+            Available: () => true,
+            CreateAsync(settings) {
+                embeds.push(settings);
+                return Promise.resolve(`embed-${embeds.length}`);
+            },
+            Close(id) { closed.push(id); },
+            PostMessage(id, message) {
+                messages.push({ id, message });
+                return true;
+            },
+            State: () => ({ status: "ready" }),
+            Message: { Connect(callback) { messageHandler = callback; } },
+            Changed: { Connect() {} },
+        },
+        Layout: { OpenPanel: (id, props) => { opened.push({ id, props }); } },
+        Process: {
+            Spawn(settings) {
+                spawnCalls.push(settings);
+                throw Error("The legacy Process.Spawn path must not run in package mode.");
+            },
+        },
+        Server: {
+            RpcAsync(service, method, input, rpcOptions) {
+                calls.push({ service, method, input, options: rpcOptions });
+                let output;
+                try {
+                    output = respond(method, input);
+                } catch (error) {
+                    return Promise.reject(error);
+                }
+                return Promise.resolve(output).then(value => ({ ok: true, json: { output: value } }));
+            },
+        },
+        Sessions: { Routed: () => ({ id: sessionId }) },
+        Theme: {
+            Resolve: () => "#11223344",
+            Changed: { Connect() {} },
+        },
+        Toast: {
+            Info: (title, message) => { toasts.push({ kind: "info", title, message }); },
+            Error: (title, message) => { toasts.push({ kind: "error", title, message }); },
+        },
+    };
+
+    const task = {
+        spawn(callback) {
+            const record = { state: "pending" };
+            const promise = (async () => callback())();
+            record.promise = promise;
+            spawned.push(record);
+            promise.then(
+                () => { record.state = "fulfilled"; },
+                () => { record.state = "rejected"; },
+            );
+            return promise;
+        },
+        wait(ms) {
+            const pending = deferred();
+            waits.push({ ms, ...pending });
+            return pending.promise;
+        },
+    };
+
+    function localRequire(specifier) {
+        if (specifier === "@opencode/plugin") return { defineWindow: setup => setup };
+        if (specifier === "@opencode/ui") return ui;
+        throw Error(`Unexpected require: ${specifier}`);
+    }
+
+    const module = { exports: {} };
+    runInNewContext(source, {
+        module,
+        exports: module.exports,
+        require: localRequire,
+        task,
+    }, { filename: "rune/init.js" });
+
+    const ctx = {
+        GetService(name) {
+            if (!services[name]) throw Error(`Unexpected service: ${name}`);
+            return services[name];
+        },
+        CreateSignal: () => ({
+            Fire() { signalVersion++; },
+            Version() { signalReads++; return signalVersion; },
+        }),
+        CreateEditor(initial) {
+            let value = initial;
+            let focused = false;
+            return {
+                Text: () => value,
+                SetText(next) { value = next; },
+                Focused: () => focused,
+                Focus() { focused = true; },
+            };
+        },
+        AddPanel(definition) { panel = definition; },
+        AddCommand(definition) { command = definition; },
+        Disposing: { Connect() {} },
+    };
+    module.exports(ctx);
+
+    async function flush() {
+        // Drain promise jobs without timers; pending RPCs and waits stay manually controlled.
+        for (let index = 0; index < 24; index++) await Promise.resolve();
+    }
+
+    async function focus() {
+        panel.onFocus({ sessionId });
+        await flush();
+    }
+
+    function render(width = 800) {
+        return panel.render({ Handler: action => action }, { sessionId, width });
+    }
+
+    function emitEmbed(message, id = "embed-1") {
+        assert.ok(messageHandler, "Embed message handler is registered");
+        messageHandler(id, message);
+    }
+
+    function ready(address) {
+        if (address) command.run(address);
+        emitEmbed({ ready: true });
+        if (address) emitEmbed({ busy: false });
+        messages.length = 0;
+    }
+
+    async function releaseWait(index = 0) {
+        assert.ok(waits[index], `Expected task.wait at index ${index}`);
+        waits[index].resolve();
+        await flush();
+    }
+
+    return {
+        calls,
+        embeds,
+        messages,
+        confirmations,
+        selections,
+        spawnCalls,
+        waits,
+        spawned,
+        opened,
+        closed,
+        toasts,
+        panel,
+        command,
+        focus,
+        flush,
+        render,
+        emitEmbed,
+        ready,
+        releaseWait,
+        method: name => calls.filter(call => call.method === name),
+        signalReads: () => signalReads,
+    };
+}
+
+test("package focus uses local RPC, unwraps the origin, and shows Chromium setup", async () => {
+    const h = createHarness();
+    await h.focus();
+
+    assert.equal(h.spawnCalls.length, 0);
+    const start = h.method("companionStart")[0];
+    assert.equal(start.service, "device-lab");
+    assert.deepEqual({ ...start.input }, { sessionId });
+    assert.deepEqual({ ...start.options }, { timeout: 90, server: "local" });
+    assert.equal(h.embeds.length, 1);
+    assert.equal(h.embeds[0].url, `${origin}#rune`);
+    assert.equal(h.method("browserStatus").length, 1);
+    assert.ok(h.calls.every(call => call.options.server === "local"));
+    assert.equal(h.method("installBrowser").length, 0);
+
+    const setup = control(h.render(), "device-lab-setup-browser");
+    assert.equal(setup.text, "Set up Chromium");
+    assert.ok(h.signalReads() > 0);
+    h.emitEmbed({ ready: true });
+    assert.ok(find(node => node.name === "embed" && node.args[0]?.embed === "embed-1", h.render()));
+});
+
+test("status, rendering, and dismissing Chromium approval never start a download", async () => {
+    const h = createHarness({ confirm: false });
+    await h.focus();
+    h.render(1200);
+    h.render(390);
+    assert.equal(h.method("installBrowser").length, 0);
+    assert.equal(h.confirmations.length, 0);
+
+    await control(h.render(), "device-lab-setup-browser").onPress();
+    assert.equal(h.confirmations.length, 1);
+    assert.equal(h.method("installBrowser").length, 0);
+    assert.equal(h.waits.length, 0);
+    assert.equal(control(h.render(), "device-lab-setup-browser").text, "Set up Chromium");
+});
+
+test("approved Chromium setup states the download cost, polls, and updates the panel", async () => {
+    const h = createHarness({
+        confirm: true,
+        responses: {
+            installBrowser: () => ({ id: "browser-job", state: "running" }),
+            browserInstall: () => ({
+                id: "browser-job",
+                state: "ready",
+                browser: { installed: true },
+            }),
+        },
+    });
+    await h.focus();
+    h.ready(url);
+
+    const installing = control(h.render(), "device-lab-setup-browser").onPress();
+    await h.flush();
+    assert.equal(h.confirmations.length, 1);
+    const confirmation = h.confirmations[0];
+    assert.equal(confirmation.title, "Download Chromium for Device emulation?");
+    assert.match(confirmation.body, /large Playwright download/);
+    assert.match(confirmation.body, /significant network data and disk space/);
+    assert.match(confirmation.body, /Nothing downloads without your approval/);
+    assert.equal(confirmation.confirmLabel, "Download Chromium");
+
+    const installs = h.method("installBrowser");
+    assert.equal(installs.length, 1);
+    assert.deepEqual({ ...installs[0].input }, { download: true });
+    assert.equal(installs[0].options.server, "local");
+    assert.equal(control(h.render(), "device-lab-setup-browser").text, "Cancel Chromium setup");
+    assert.equal(h.waits.length, 1);
+    assert.equal(h.waits[0].ms, 1);
+
+    await h.releaseWait();
+    await installing;
+    assert.equal(h.method("browserInstall").length, 1);
+    assert.deepEqual({ ...h.method("browserInstall")[0].input }, { id: "browser-job" });
+    assert.equal(control(h.render(), "device-lab-setup-browser"), undefined);
+    assert.equal(h.messages.filter(entry => entry.message.run === true).length, 1);
+    assert.ok(h.toasts.some(toast => toast.kind === "info" && /Chromium is ready/.test(toast.message)));
+});
+
+test("cancelling a pending Chromium start cancels its late job and ignores a ready result", async () => {
+    const start = deferred();
+    const h = createHarness({
+        confirm: true,
+        responses: { installBrowser: () => start.promise },
+    });
+    await h.focus();
+    h.ready(url);
+
+    const installing = control(h.render(), "device-lab-setup-browser").onPress();
+    await h.flush();
+    assert.equal(h.method("installBrowser").length, 1);
+    const cancelling = control(h.render(), "device-lab-setup-browser");
+    assert.equal(cancelling.text, "Cancel Chromium setup");
+    await cancelling.onPress();
+    assert.equal(h.method("cancelBrowserInstall").length, 0);
+
+    start.resolve({ id: "late-browser-job", state: "ready", browser: { installed: true } });
+    await installing;
+    await h.flush();
+    const cancellations = h.method("cancelBrowserInstall");
+    assert.equal(cancellations.length, 1);
+    assert.deepEqual({ ...cancellations[0].input }, { id: "late-browser-job" });
+    assert.equal(h.method("browserInstall").length, 0);
+    assert.equal(control(h.render(), "device-lab-setup-browser").text, "Set up Chromium");
+    assert.equal(h.messages.some(entry => entry.message.run === true), false);
+    assert.equal(h.toasts.some(toast => /Chromium is ready/.test(toast.message)), false);
+});
+
+test("cancelling Chromium polling stops before another poll and does not run", async () => {
+    const h = createHarness({
+        confirm: true,
+        responses: {
+            installBrowser: () => ({ id: "browser-job", state: "running" }),
+            browserInstall: () => ({
+                id: "browser-job",
+                state: "ready",
+                browser: { installed: true },
+            }),
+        },
+    });
+    await h.focus();
+    h.ready(url);
+
+    const installing = control(h.render(), "device-lab-setup-browser").onPress();
+    await h.flush();
+    assert.equal(h.waits.length, 1);
+    await control(h.render(), "device-lab-setup-browser").onPress();
+    assert.deepEqual({ ...h.method("cancelBrowserInstall")[0].input }, { id: "browser-job" });
+
+    await h.releaseWait();
+    await installing;
+    assert.equal(h.method("browserInstall").length, 0);
+    assert.equal(control(h.render(), "device-lab-setup-browser").text, "Set up Chromium");
+    assert.equal(h.messages.some(entry => entry.message.run === true), false);
+    assert.equal(h.toasts.some(toast => /Chromium is ready/.test(toast.message)), false);
+});
+
+test("cancelling iOS polling stops before another poll and does not run", async () => {
+    const inventory = {
+        devices: [],
+        deviceTypes: [{ identifier: iosDeviceType, name: "iPhone 16 Pro" }],
+        configured: null,
+    };
+    const h = createHarness({
+        confirm: true,
+        select: iosDeviceType,
+        responses: {
+            simulators: () => inventory,
+            installSimulator: () => ({ id: "ios-job", state: "running" }),
+            simulatorInstall: () => ({
+                id: "ios-job",
+                state: "ready",
+                device: { udid: "UDID-1", name: "iPhone 16 Pro" },
+            }),
+        },
+    });
+    await h.focus();
+    control(h.render(), "device-lab-mode").onPress();
+    await h.flush();
+
+    const installing = control(h.render(), "device-lab-setup-ios").onPress();
+    await h.flush();
+    assert.equal(h.waits.length, 1);
+    await control(h.render(), "device-lab-setup-ios").onPress();
+    assert.deepEqual({ ...h.method("cancelSimulatorInstall")[0].input }, { id: "ios-job" });
+
+    await h.releaseWait();
+    await installing;
+    assert.equal(h.method("simulatorInstall").length, 0);
+    assert.equal(control(h.render(), "device-lab-setup-ios").text, "Set up iOS");
+    assert.equal(h.messages.some(entry => entry.message.run === true), false);
+});
+
+test("iOS setup selects a model, confirms the runtime cost, and polls installation", async () => {
+    const inventory = {
+        devices: [{ udid: "UDID-1", name: "iPhone 16 Pro" }],
+        deviceTypes: [{ identifier: iosDeviceType, name: "iPhone 16 Pro" }],
+        configured: "UDID-1",
+    };
+    const h = createHarness({
+        confirm: true,
+        select: iosDeviceType,
+        responses: {
+            simulators: () => inventory,
+            installSimulator: () => ({ id: "ios-job", state: "running" }),
+            simulatorInstall: () => ({
+                id: "ios-job",
+                state: "ready",
+                device: { udid: "UDID-1", name: "iPhone 16 Pro" },
+            }),
+        },
+    });
+    await h.focus();
+    control(h.render(), "device-lab-mode").onPress();
+    await h.flush();
+
+    const installing = control(h.render(), "device-lab-setup-ios").onPress();
+    await h.flush();
+    assert.equal(h.selections.length, 1);
+    assert.equal(h.selections[0].title, "Choose an iOS Simulator model");
+    assert.deepEqual(Array.from(h.selections[0].options, option => ({ ...option })), [
+        { value: iosDeviceType, label: "iPhone 16 Pro" },
+    ]);
+    assert.equal(h.confirmations.length, 1);
+    assert.equal(h.confirmations[0].title, "Set up iPhone 16 Pro?");
+    assert.match(h.confirmations[0].body, /large iOS runtime will be downloaded/);
+    const installs = h.method("installSimulator");
+    assert.equal(installs.length, 1);
+    assert.deepEqual({ ...installs[0].input }, { deviceType: iosDeviceType, download: true });
+    assert.equal(h.waits.length, 1);
+
+    await h.releaseWait();
+    await installing;
+    assert.deepEqual({ ...h.method("simulatorInstall")[0].input }, { id: "ios-job" });
+    assert.equal(control(h.render(), "device-lab-setup-ios").text, "Set up iOS");
+    assert.ok(h.toasts.some(toast => toast.kind === "info" && /iPhone 16 Pro is ready/.test(toast.message)));
+    assert.equal(h.method("installBrowser").length, 0);
+});

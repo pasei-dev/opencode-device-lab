@@ -31,10 +31,11 @@ ENGINE_FILES = (
     "Contents/Frameworks/Chromium Embedded Framework.framework/Libraries/libcef_sandbox.dylib",
 )
 OPTIONAL_IOS_ERROR = (
-    "Apple Simulator is optional. Install an iOS runtime and run npm run setup:ios. "
-    "Emulation needs no download."
+    "Apple Simulator is optional. Choose Set up iOS in Device Lab or ask the agent "
+    "to install a Simulator. Device emulation needs no iOS download."
 )
-IPHONE_SAFARI_LABEL = "iPhone 13 mini · Safari"
+IOS_EMPTY_LABEL = "No Simulator set up"
+IOS_SETUP_LABEL = "Set up iOS"
 METRIC_KEYS = ("ttfb", "fcp", "lcp", "load", "cls", "overflow")
 METRIC_VALUE = re.compile(
     r"^(?:\d+(?:\.\d+)?\s*(?:ms|s|px)|-?\d+(?:\.\d+)?)$"
@@ -92,6 +93,26 @@ def safe_name(value):
 def one_line(value, limit=600):
     text = " ".join(str(value).splitlines()).strip()
     return text[:limit] or "unspecified failure"
+
+
+def write_fake_xcrun(path):
+    path.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' \"$*\" >> \"$DEVICE_LAB_SIMCTL_LOG\"\n"
+        "if [ \"$1\" != \"simctl\" ]; then\n"
+        "    echo \"unexpected xcrun arguments: $*\" >&2\n"
+        "    exit 90\n"
+        "fi\n"
+        "shift\n"
+        "case \"$*\" in\n"
+        "    \"list devices available --json\") printf '%s\\n' '{\"devices\":{}}' ;;\n"
+        "    \"list runtimes --json\") printf '%s\\n' '{\"runtimes\":[]}' ;;\n"
+        "    \"list devicetypes --json\") printf '%s\\n' '{\"devicetypes\":[]}' ;;\n"
+        "    *) echo \"unexpected simctl arguments: $*\" >&2; exit 91 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
 
 
 def response_for_id(data, request_id):
@@ -399,6 +420,8 @@ class Verifier:
         )
         self.run_dir = run_dir
         self.artifacts = artifacts
+        self.fake_xcrun = run_dir / "fake-xcrun"
+        self.simctl_log = run_dir / "simctl-calls.log"
         self.logs_dir = artifacts / "logs"
         self.password = secrets.token_urlsafe(32)
         self.authorization = base64.b64encode(
@@ -461,6 +484,8 @@ class Verifier:
                 "DEVICE_LAB_RESULTS": str(self.run_dir / "results"),
                 "DEVICE_LAB_DOWNLOADS": str(self.run_dir / "downloads"),
                 "DEVICE_LAB_SIMULATOR_ID_FILE": str(self.run_dir / "missing-simulator-id"),
+                "DEVICE_LAB_XCRUN": str(self.fake_xcrun),
+                "DEVICE_LAB_SIMCTL_LOG": str(self.simctl_log),
                 "PLAYWRIGHT_BROWSERS_PATH": "0",
                 "UV_OFFLINE": "1",
                 "npm_config_offline": "true",
@@ -580,6 +605,7 @@ class Verifier:
         ):
             path = self.run_dir / relative if relative != "logs" else self.logs_dir
             path.mkdir(parents=True, exist_ok=True)
+        write_fake_xcrun(self.fake_xcrun)
         plugins = self.run_dir / "home" / "Library" / "Application Support" / "rune-opencode" / "plugins"
         plugins.mkdir(parents=True, exist_ok=True)
         install_link = plugins / "device-lab"
@@ -781,6 +807,8 @@ class Verifier:
                 "--inspect-socket",
                 "inspect.sock",
                 "--inspect-background",
+                # Development harness only: this intentionally keeps the legacy
+                # Process.Spawn path; it is not the documented installation method.
                 "--plugin-dir",
                 self.rune_dir,
                 "--size",
@@ -973,11 +1001,14 @@ class Verifier:
     def ios_ready(self, response):
         mode = self.element(response, "device-lab-mode")
         device = self.element(response, "device-lab-ios-device")
+        setup = self.element(response, "device-lab-setup-ios")
         return bool(
             self.element(response, "plugin-device-lab-simulation")
             and OPTIONAL_IOS_ERROR in self.texts(response)
             and device
-            and device.get("text") == IPHONE_SAFARI_LABEL
+            and device.get("text") == IOS_EMPTY_LABEL
+            and setup
+            and setup.get("label") == IOS_SETUP_LABEL
             and mode
             and mode.get("label") == "Apple Simulator, selected"
             and self.mode_enabled(response)
@@ -1167,15 +1198,21 @@ class Verifier:
         self.check_device_warnings(ios, "ios-error")
         mode = self.element(ios, "device-lab-mode")
         device = self.element(ios, "device-lab-ios-device")
+        setup = self.element(ios, "device-lab-setup-ios")
         self.record_check(
             "exact_optional_ios_error",
             OPTIONAL_IOS_ERROR in self.texts(ios),
             "exact optional-iOS error is absent",
         )
         self.record_check(
-            "ios_safari_label",
-            bool(device and device.get("text") == IPHONE_SAFARI_LABEL),
-            "iPhone 13 mini Safari label is absent",
+            "ios_empty_setup_controls",
+            bool(
+                device
+                and device.get("text") == IOS_EMPTY_LABEL
+                and setup
+                and setup.get("label") == IOS_SETUP_LABEL
+            ),
+            "empty Simulator label or Set up iOS button is absent",
         )
         self.record_check(
             "ios_mode_enabled_selected",
@@ -1190,6 +1227,7 @@ class Verifier:
                 "exact_error": OPTIONAL_IOS_ERROR,
                 "exact_error_element_count": self.texts(ios).count(OPTIONAL_IOS_ERROR),
                 "device": device,
+                "setup": setup,
                 "mode": mode,
                 "metrics": self.metrics_evidence(ios),
             },
@@ -1229,6 +1267,25 @@ class Verifier:
             fixture_loads >= 2,
             "fixture was not loaded for both emulation runs",
         )
+        simulator_calls = (
+            self.simctl_log.read_text(encoding="utf-8").splitlines()
+            if self.simctl_log.exists()
+            else []
+        )
+        allowed_simulator_calls = {
+            "simctl list devices available --json",
+            "simctl list runtimes --json",
+            "simctl list devicetypes --json",
+        }
+        self.record_check(
+            "simulator_inventory_isolated",
+            len(simulator_calls) >= 3
+            and all(call in allowed_simulator_calls for call in simulator_calls),
+            f"unexpected Simulator commands: {simulator_calls}",
+        )
+        save_json(
+            self.artifacts / "simulator-calls.json", {"calls": simulator_calls}
+        )
         self.record_check(
             "pristine_sources_unchanged",
             self.source_hashes_before == self.hash_sources(),
@@ -1244,6 +1301,7 @@ class Verifier:
                 "checks": self.checks,
                 "session_id": self.session_id,
                 "fixture_loads": fixture_loads,
+                "simulator_calls": simulator_calls,
                 "widths": self.width_summaries,
                 "companion_downloads": [
                     str(path.relative_to(self.run_dir))
@@ -1553,18 +1611,24 @@ def parse_args(argv=None):
   with cp -c (clonefile when supported) and fails before launch if they are unavailable;
   it never downloads an engine. Standard macOS ps, lsof, cp, and codesign are required.
   The signed app must support --live, --realtime, --inspect-socket, and
-  --inspect-background.
+  --inspect-background. A scratch xcrun fake supplies empty Simulator inventory
+  and rejects every command except read-only device, runtime, and device-type inventory.
 
 What it runs:
   A loopback HTTP fixture and opencode serve --hostname 127.0.0.1 --port 0, a real
   Basic-auth API session, and the signed app with pristine production rune/ via
-  --plugin-dir. A scratch-HOME symlink resolves the unmodified plugin spawn command
-  to the production companion. Ports and the scratch-only password are random.
+  --plugin-dir. This intentionally selects the legacy Process.Spawn development
+  path; it is not the documented installation method. A scratch-HOME symlink
+  resolves the unmodified plugin spawn command to the production companion. Ports
+  and the scratch-only password are random.
   All six HTTP/HTTPS proxy variables point to a loopback deny proxy; only exact
   loopback hosts bypass it. Engine download or successful update-index log lines fail.
-  DEVICE_LAB_RESULTS, DEVICE_LAB_DOWNLOADS, and DEVICE_LAB_SIMULATOR_ID_FILE point
-  into scratch. The nonexistent Simulator ID file guarantees the optional-iOS error
-  without reading production configuration or booting/focusing Apple Simulator.
+  DEVICE_LAB_RESULTS, DEVICE_LAB_DOWNLOADS, DEVICE_LAB_SIMULATOR_ID_FILE,
+  DEVICE_LAB_XCRUN, and DEVICE_LAB_SIMCTL_LOG point into scratch. The nonexistent
+  Simulator ID file keeps production configuration unread. The fake xcrun returns
+  empty inventory and logs calls; any boot, creation, or other command fails the
+  check. The test expects missing-default guidance and empty/setup controls without
+  invoking setup or booting/focusing Apple Simulator.
   Inspector input/action/resize/snap/quit calls are used; no visible-window focus,
   fixture-only Rune mode, npm install/setup, or Simulator setup is used.
 

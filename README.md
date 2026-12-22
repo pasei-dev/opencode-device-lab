@@ -2,36 +2,27 @@
 
 # Device Lab
 
-**Mobile previews, performance metrics, and optional real Safari testing.**
+**Mobile previews, performance metrics, and real Safari testing.**
 
-![OpenCode 1467+](https://img.shields.io/badge/OpenCode-1467%2B-black)
-![Rune contract 1.22](https://img.shields.io/badge/Rune%20contract-1.22-black)
+![OpenCode 2.6.6+](https://img.shields.io/badge/OpenCode-2.6.6%2B-black)
+![GUI contract 1.22](https://img.shields.io/badge/GUI%20contract-1.22-black)
 ![license: MIT](https://img.shields.io/badge/license-MIT-black)
 
 </div>
 
-Device Lab adds a native mobile-preview panel to [OpenCode](https://github.com/anomalyco/opencode). Emulate phones with CPU and network throttling, measure page performance, or open a dedicated iPhone 13 mini in real Safari.
+Device Lab adds a mobile-preview panel to [OpenCode Desktop](https://opencode.ai/docs/). Emulate phones with CPU and network throttling, measure page performance, or drive real Safari in any available iOS Simulator model.
 
 ![Device Lab pane with a mobile travel demo, native controls, and live performance metrics](docs/device-lab.png)
 
 ## Install
 
-The panel requires macOS, OpenCode 1467 or newer, and [Node.js](https://nodejs.org/) 20 or newer. On a fresh installation:
-
 ```sh
-mkdir -p "$HOME/Developer"
-git clone https://github.com/pasei-dev/opencode-device-lab.git "$HOME/Developer/opencode-device-lab"
-cd "$HOME/Developer/opencode-device-lab"
-npm ci
-npm run setup
-mkdir -p "$HOME/Library/Application Support/rune-opencode/plugins"
-ln -s "$PWD/rune" "$HOME/Library/Application Support/rune-opencode/plugins/device-lab"
+opencode plugin add github:pasei-dev/opencode-device-lab#main
 ```
 
-`npm run setup` downloads [Playwright](https://playwright.dev) Chromium. The symlink lets the plugin resolve the companion from the repository root.
+Approve the requested capabilities when OpenCode asks. Node.js 20+ must be on `PATH`, or set `DEVICE_LAB_NODE_BIN` to its executable. OpenCode does not run package lifecycle scripts, so installation downloads no browser or iOS runtime. No clone, symlink, or separate GUI step is needed.
 
-> [!NOTE]
-> Plugins are a startup key. Restart OpenCode after adding Device Lab and approve its `embeds` and `process` capability prompts.
+On first emulation use, choose **Set up Chromium** and approve the Playwright download. Nothing downloads before that confirmation. Real Safari setup is separate and does not need Chromium.
 
 ## Use the panel
 
@@ -41,62 +32,48 @@ Open a session and run:
 /device-lab https://example.com
 ```
 
-The panel stays beside the session while you inspect and interact with the page.
-
 ![Device Lab panel beside an untitled test session in OpenCode](docs/device-lab-session.png)
 
 | Control | What it does |
 | --- | --- |
-| Device | Choose iPhone 13 mini, iPhone SE, iPhone 16 Pro, or Pixel 7. |
+| Device | Choose an emulated iPhone or Pixel preset. |
 | Rotate and frame | Switch orientation or hide the hardware frame. |
 | CPU | Select normal speed or 4×/6× slowdown. |
 | Network | Use full speed or 4G with 100 ms latency, 4 Mbps down, and 1 Mbps up. |
 | Benchmark | Compare the median of three fresh loads with the previous run at the same settings. |
-| Apple Simulator | Switch between Chromium emulation and optional real Safari. |
+| Set up Chromium | Approve the one-time Playwright download required for emulation. |
+| Apple Simulator | Switch between Chromium emulation and real Safari. |
+| Set up iOS | Choose any Apple iOS Simulator model and install it if needed. |
 
 The panel supports navigation, tap, text, keys, scrolling, and PNG captures. Live metrics include TTFB, FCP, LCP, load time, cumulative layout shift, and horizontal overflow.
 
-## Drive it as an agent
-
-With a page running on port 3000:
-
-```sh
-node drive.js http://127.0.0.1:3000 \
-  --device mini --cpu 4 --network 4g \
-  --action '{"action":"tap","x":30,"y":40}' \
-  --action '{"action":"benchmark"}' \
-  --capture "$TMPDIR/device-lab.jpg"
-```
-
-Actions run in order, stdout is one JSON object, and the companion starts and stops with the command. Run `node drive.js --help` for every option and action.
-
 ## Optional real Safari
 
-Real Safari needs [Xcode](https://developer.apple.com/xcode/) and an Apple iOS runtime. Emulation does not. Only run the first command when you accept Apple's large runtime download:
+Choose **Apple Simulator → Set up iOS**, select a model from Apple’s device-type catalog, and confirm. The catalog remains available when no runtime is installed. Device Lab creates and selects a Simulator with that model. If a compatible runtime is missing, Apple’s large iOS runtime downloads only after your confirmation. Installed Simulators appear in the panel’s Simulator selector.
+
+Agents can use the plugin’s `device_lab_simulators`, `device_lab_install_ios`, and `device_lab_select_ios` tools. The install tool accepts an Apple `deviceType` identifier and a `download` boolean. It must ask you before passing `download: true`.
+
+Safari input happens in Apple Simulator. Metrics, benchmarks, CPU throttling, and network throttling remain emulation-only. The OpenCode server and Desktop app must run on the same Mac for Simulator setup and capture.
+
+## Drive it as an agent
+
+From a source checkout, the companion driver accepts an installed Simulator UDID:
 
 ```sh
-npm run download:ios
-npm run setup:ios
-npm run verify:ios
-npm run verify:ios:reload
-npm run verify:ios:shutdown
-npm run verify:ios:driver -- --capture "$TMPDIR/device-lab-ios.png"
+node drive.js https://example.com \
+  --mode ios \
+  --simulator <udid> \
+  --capture "$TMPDIR/device-lab-ios.png"
 ```
 
-`setup:ios` creates only `Device Lab — iPhone 13 mini` and records its UDID in `.simulator-id`. Select **Apple Simulator** in the panel; use **Open Simulator** for Safari input. Metrics, benchmarks, and throttling remain emulation-only.
-
-Device Lab waits for the visible Safari tab to finish loading with a fresh document origin before returning a frame. The same check covers same-URL reloads and redirects.
+Actions run in order, stdout is one JSON object, and the companion starts and stops with the command. If Chromium is missing, emulation refuses to run until you explicitly pass `--download-browser`; the flag is the approval for that download. Run `node drive.js --help` for every option and action.
 
 ## Limits
 
-- The [Rune](https://github.com/anomalyco/opencode-rune) panel requires macOS and OpenCode 1467 or newer.
-- Emulation uses Chromium, not WebKit. Its measurements are not Safari results.
-- Real Safari supports one dedicated iPhone 13 mini. Tap and text input happen in Apple Simulator.
+- Device emulation uses Chromium, not WebKit. Its measurements are not Safari results.
+- Real Safari supports the iPhone and iPad models in Apple’s device-type catalog when a compatible installed or approved downloadable runtime is available. Tap and text input happen in Apple Simulator.
+- Chromium and iOS runtime downloads are large and require explicit approval. Device emulation needs Chromium but no Xcode; real Safari needs an iOS runtime but no Chromium.
 - Benchmark results vary with the host and network. Comparisons require matching settings.
-
-## License
-
-MIT. See [LICENSE](LICENSE).
 
 ## Development
 
@@ -105,6 +82,15 @@ npm ci
 npm run setup
 npm test
 python3 scripts/verify-headless-recovery.test.py
+node scripts/verify-package.js "$(command -v opencode)"
 ```
 
-See [AGENTS.md](AGENTS.md) for the Rune smoke, offline headless recovery, and optional Safari verification gates.
+Optional Simulator setup from a checkout:
+
+```sh
+node setup-ios.js --list
+node setup-ios.js --device-type com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro
+node setup-ios.js --device-type com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro --download
+```
+
+The last command permits a large Apple runtime download. See [AGENTS.md](https://github.com/pasei-dev/opencode-device-lab/blob/main/AGENTS.md) for the Rune smoke, offline headless recovery, and live Safari verification gates.

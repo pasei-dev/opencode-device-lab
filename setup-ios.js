@@ -1,40 +1,49 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { installSimulator, simulatorInventory } from "./simulator.js";
 
-const idFile = process.env.DEVICE_LAB_SIMULATOR_ID_FILE || new URL(".simulator-id", import.meta.url);
-const type = "com.apple.CoreSimulator.SimDeviceType.iPhone-13-mini";
-const name = "Device Lab — iPhone 13 mini";
-function simctl(...args) {
-    return execFileSync("/usr/bin/xcrun", ["simctl", ...args], { encoding: "utf8" }).trim();
-}
+const usage = `Usage: node setup-ios.js [--device-type <identifier>] [--download] [--list]
 
-export function setup({ run = simctl, idFile: target = idFile, log = console } = {}) {
-    if (existsSync(target)) {
-        log.log("Device Lab already has a simulator configured. Run npm run verify:ios.");
+Create and select a Device Lab Simulator. --download permits Apple's large iOS
+runtime download when no compatible runtime is installed. --list prints models
+and installed devices as JSON without changing anything.`;
+
+export async function setup({ log = console, ...options } = {}) {
+    try {
+        const device = await installSimulator(options);
+        log.log(`${device.created ? "Created" : "Using"} ${device.name} on ${device.runtimeName}.`);
         return true;
-    }
-    const { runtimes } = JSON.parse(run("list", "runtimes", "--json"));
-    const runtime = runtimes.filter(item => item.isAvailable && item.identifier.includes(".iOS-")
-        && item.supportedDeviceTypes?.some(device => device.identifier === type))
-        .sort((a, b) => b.version.localeCompare(a.version, "en", { numeric: true }))[0];
-    if (!runtime) {
-        log.error("Apple Simulator is optional and no compatible iOS runtime is available. Device emulation needs no iOS download. Install a runtime in Xcode → Settings → Components or run npm run download:ios, then rerun npm run setup:ios.");
+    } catch (error) {
+        log.error(error.message);
         return false;
     }
-    const id = run("create", name, type, runtime.identifier);
-    writeFileSync(target, id + "\n", { flag: "wx", mode: 0o600 });
-    log.log(`Created ${name} on ${runtime.name}.`);
-    return true;
+}
+
+async function main(argv) {
+    const options = {};
+    let list = false;
+    for (let index = 0; index < argv.length; index++) {
+        const argument = argv[index];
+        if (argument === "--download") options.download = true;
+        else if (argument === "--list") list = true;
+        else if (argument === "--help") {
+            console.log(usage);
+            return;
+        } else if (argument === "--device-type") {
+            options.deviceType = argv[++index];
+            if (!options.deviceType) throw Error("--device-type needs a value.");
+        } else throw Error(`Unknown option ${argument}.\n${usage}`);
+    }
+    if (list) {
+        console.log(JSON.stringify(await simulatorInventory(), null, 2));
+        return;
+    }
+    if (!await setup(options)) process.exitCode = 1;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-    try {
-        if (!setup()) process.exitCode = 1;
-    } catch (error) {
-        const detail = String(error.stderr || error.message).trim().split("\n")[0];
-        console.error(`Apple Simulator setup failed: ${detail}`);
+    main(process.argv.slice(2)).catch(error => {
+        console.error(`Apple Simulator setup failed: ${String(error.stderr || error.message).trim().split("\n")[0]}`);
         process.exitCode = 1;
-    }
+    });
 }

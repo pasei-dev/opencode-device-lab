@@ -24,15 +24,25 @@ function closeFirstPreview() {
 }
 
 let openSafariCalls = 0;
-export async function openSafari(url) {
+function rotatedFrame() {
+    const image = Buffer.alloc(24);
+    image.writeUInt32BE(0x89504e47, 0);
+    image.writeUInt32BE(0x0d0a1a0a, 4);
+    image.writeUInt32BE(13, 8);
+    image.writeUInt32BE(0x49484452, 12);
+    image.writeUInt32BE(812, 16);
+    image.writeUInt32BE(375, 20);
+    return image;
+}
+export async function openSafari(url, options) {
     openSafariCalls++;
-    send({ type: "openSafari", call: openSafariCalls, url });
+    send({ type: "openSafari", call: openSafariCalls, url, udid: options?.udid });
     if (openSafariCalls > 1) {
         return new Promise(() => {
             setInterval(() => {}, 1000);
         });
     }
-    return { close: closeFirstPreview };
+    return { close: closeFirstPreview, frame: async () => rotatedFrame(), width: 375, height: 812 };
 }
 
 export function cancelSafari() {
@@ -48,7 +58,10 @@ const browser = {
     },
 };
 const profile = { screen: { width: 375, height: 812 } };
-export const chromium = { launch: async () => browser };
+export const chromium = { launch: async () => {
+    send({ type: "launch" });
+    return browser;
+} };
 export const devices = {
     "iPhone 13 Mini": profile,
     "iPhone 16 Pro": profile,

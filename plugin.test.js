@@ -1,0 +1,368 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import defaultPlugin, { createDeviceLabPlugin } from "./index.js";
+
+const udid = "123E4567-E89B-42D3-A456-426614174000";
+const deviceType = "com.apple.CoreSimulator.SimDeviceType.iPhone-15-Pro";
+const origin = "http://127.0.0.1:3000/";
+
+function deferred() {
+    let resolve;
+    let reject;
+    const promise = new Promise((resolvePromise, rejectPromise) => {
+        resolve = resolvePromise;
+        reject = rejectPromise;
+    });
+    return { promise, resolve, reject };
+}
+
+async function within(promise, label) {
+    let timer;
+    const expired = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(Error(`${label} timed out.`)), 1000);
+    });
+    try {
+        return await Promise.race([promise, expired]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function createHarness(overrides = {}, events = []) {
+    const namespaces = [];
+    const tools = new Map();
+    let definition;
+    let handlers;
+    const dependencies = {
+        inventory: async () => ({ configured: null, devices: [], deviceTypes: [] }),
+        select: async input => ({ udid: input.udid }),
+        startInstall: () => ({ id: "job-default", state: "running" }),
+        waitInstall: async () => ({ udid }),
+        getInstall: id => ({ id, state: "running" }),
+        cancelInstall: id => ({ id, state: "error", error: "cancelled" }),
+        stopInstalls: () => {},
+        checkBrowser: async () => ({ installed: false }),
+        startBrowser: () => ({ id: "browser-job-default", state: "running" }),
+        getBrowserJob: id => ({ id, state: "running" }),
+        cancelBrowser: id => ({ id, state: "error", error: "cancelled" }),
+        stopBrowsers: () => {},
+        start: async () => ({ origin }),
+        stop: async () => {},
+        stopAll: async () => {},
+        ...overrides,
+    };
+    const ctx = {
+        rpc: {
+            async register(rpcDefinition, rpcHandlers) {
+                definition = rpcDefinition;
+                handlers = rpcHandlers;
+                return {
+                    async dispose() {
+                        events.push("rpc.dispose");
+                    },
+                };
+            },
+        },
+        tool: {
+            async transform(callback) {
+                await callback({
+                    namespace: value => namespaces.push(value),
+                    add: value => tools.set(value.name, value),
+                });
+                return {
+                    async dispose() {
+                        events.push("tools.dispose");
+                    },
+                };
+            },
+        },
+    };
+    const plugin = createDeviceLabPlugin(dependencies);
+    const cleanup = await plugin.setup(ctx);
+    return { plugin, definition, handlers, namespaces, tools, cleanup, events };
+}
+
+test("plugin and RPC registration expose the Device Lab public methods", async () => {
+    const harness = await createHarness();
+    const methods = [
+        "browserStatus",
+        "installBrowser",
+        "browserInstall",
+        "cancelBrowserInstall",
+        "simulators",
+        "installSimulator",
+        "simulatorInstall",
+        "cancelSimulatorInstall",
+        "selectSimulator",
+        "companionStart",
+        "companionStop",
+    ];
+
+    assert.equal(harness.plugin.id, "device-lab");
+    assert.equal(defaultPlugin.id, "device-lab");
+    assert.equal(harness.definition.id, "device-lab");
+    assert.deepEqual(Object.keys(harness.definition.methods).sort(), [...methods].sort());
+    assert.deepEqual(Object.keys(harness.handlers).sort(), [...methods].sort());
+});
+
+test("RPC browser status returns the injected status", async () => {
+    const status = { installed: true };
+    const calls = [];
+    const harness = await createHarness({
+        checkBrowser: (...args) => {
+            calls.push(args);
+            return status;
+        },
+    });
+
+    assert.equal(await harness.handlers.browserStatus({}), status);
+    assert.deepEqual(calls, [[]]);
+});
+
+test("RPC browser install/status/cancel forward download approval and job IDs", async () => {
+    const job = { id: "browser-job-rpc", state: "running" };
+    const status = { id: job.id, state: "ready", installed: true };
+    const cancelled = { id: job.id, state: "error", error: "cancelled" };
+    const calls = [];
+    const harness = await createHarness({
+        startBrowser: input => {
+            calls.push({ method: "start", input });
+            return job;
+        },
+        getBrowserJob: id => {
+            calls.push({ method: "status", id });
+            return status;
+        },
+        cancelBrowser: id => {
+            calls.push({ method: "cancel", id });
+            return cancelled;
+        },
+    });
+    const input = { download: true };
+
+    assert.equal(await harness.handlers.installBrowser(input), job);
+    assert.equal(await harness.handlers.browserInstall({ id: job.id }), status);
+    assert.equal(await harness.handlers.cancelBrowserInstall({ id: job.id }), cancelled);
+    assert.deepEqual(calls, [
+        { method: "start", input },
+        { method: "status", id: job.id },
+        { method: "cancel", id: job.id },
+    ]);
+    assert.equal(calls[0].input, input);
+    assert.deepEqual(calls[0].input, { download: true });
+});
+
+test("agent registration exposes namespaced object-schema codemode tools", async () => {
+    const harness = await createHarness();
+
+    assert.equal(harness.namespaces.length, 1);
+    assert.equal(harness.namespaces[0].name, "device_lab");
+    assert.deepEqual([...harness.tools.keys()].sort(), ["install_ios", "select_ios", "simulators"]);
+    for (const tool of harness.tools.values()) {
+        assert.equal(tool.input.type, "object");
+        assert.deepEqual(tool.options, { namespace: "device_lab", codemode: true });
+        assert.equal(typeof tool.execute, "function");
+    }
+    assert.deepEqual(harness.tools.get("simulators").input, {
+        type: "object",
+        additionalProperties: false,
+    });
+    assert.deepEqual(harness.tools.get("install_ios").input, {
+        type: "object",
+        properties: {
+            deviceType: { type: "string", minLength: 1, maxLength: 256 },
+            download: { type: "boolean" },
+        },
+        required: ["deviceType"],
+        additionalProperties: false,
+    });
+    assert.deepEqual(harness.tools.get("select_ios").input, {
+        type: "object",
+        properties: { udid: { type: "string", minLength: 36, maxLength: 36 } },
+        required: ["udid"],
+        additionalProperties: false,
+    });
+});
+
+test("RPC and agent inventory/select forward signals and return public values", async () => {
+    const inventory = {
+        configured: udid,
+        devices: [{ udid, name: "Device Lab — iPhone 15 Pro" }],
+        deviceTypes: [{ identifier: deviceType, name: "iPhone 15 Pro" }],
+    };
+    const selected = { udid, name: "Device Lab — iPhone 15 Pro", state: "Shutdown" };
+    const inventoryCalls = [];
+    const selectCalls = [];
+    const harness = await createHarness({
+        inventory: async options => {
+            inventoryCalls.push(options);
+            return inventory;
+        },
+        select: async options => {
+            selectCalls.push(options);
+            return selected;
+        },
+    });
+    const context = { signal: new AbortController().signal };
+
+    assert.equal(await harness.handlers.simulators({}, context), inventory);
+    assert.equal(await harness.handlers.selectSimulator({ udid }, context), selected);
+    assert.deepEqual(await harness.tools.get("simulators").execute({}, context), {
+        content: JSON.stringify(inventory, null, 2),
+    });
+    assert.deepEqual(await harness.tools.get("select_ios").execute({ udid }, context), {
+        content: JSON.stringify(selected, null, 2),
+    });
+
+    assert.equal(inventoryCalls.length, 2);
+    for (const call of inventoryCalls) {
+        assert.deepEqual(Object.keys(call), ["signal"]);
+        assert.equal(call.signal, context.signal);
+    }
+    assert.equal(selectCalls.length, 2);
+    for (const call of selectCalls) {
+        assert.deepEqual(Object.keys(call).sort(), ["signal", "udid"]);
+        assert.equal(call.udid, udid);
+        assert.equal(call.signal, context.signal);
+    }
+});
+
+test("RPC install returns the job view and status/cancel use its ID", async () => {
+    const job = { id: "job-rpc", state: "running" };
+    const status = { id: job.id, state: "ready", device: { udid } };
+    const cancelled = { id: job.id, state: "error", error: "cancelled" };
+    const calls = [];
+    const harness = await createHarness({
+        startInstall: input => {
+            calls.push({ method: "start", input });
+            return job;
+        },
+        getInstall: id => {
+            calls.push({ method: "status", id });
+            return status;
+        },
+        cancelInstall: id => {
+            calls.push({ method: "cancel", id });
+            return cancelled;
+        },
+    });
+    const input = { deviceType, download: false };
+    const context = { signal: new AbortController().signal };
+
+    assert.equal(await harness.handlers.installSimulator(input, context), job);
+    assert.equal(await harness.handlers.simulatorInstall({ id: job.id }, context), status);
+    assert.equal(await harness.handlers.cancelSimulatorInstall({ id: job.id }, context), cancelled);
+    assert.deepEqual(calls, [
+        { method: "start", input },
+        { method: "status", id: job.id },
+        { method: "cancel", id: job.id },
+    ]);
+});
+
+test("agent install starts then waits with the signal and preserves download approval", async () => {
+    const job = { id: "job-agent", state: "running" };
+    const device = { udid, name: "Device Lab — iPhone 15 Pro", created: true };
+    const calls = [];
+    let startInput;
+    let waitId;
+    let waitOptions;
+    const harness = await createHarness({
+        startInstall: input => {
+            calls.push("start");
+            startInput = input;
+            return job;
+        },
+        waitInstall: async (id, options) => {
+            calls.push("wait");
+            waitId = id;
+            waitOptions = options;
+            await Promise.resolve();
+            return device;
+        },
+    });
+    const input = { deviceType, download: true };
+    const context = { signal: new AbortController().signal };
+    const tool = harness.tools.get("install_ios");
+
+    assert.deepEqual(await tool.execute(input, context), {
+        content: JSON.stringify(device, null, 2),
+    });
+    assert.deepEqual(calls, ["start", "wait"]);
+    assert.equal(startInput, input);
+    assert.deepEqual(startInput, { deviceType, download: true });
+    assert.equal(waitId, job.id);
+    assert.deepEqual(Object.keys(waitOptions), ["signal"]);
+    assert.equal(waitOptions.signal, context.signal);
+    assert.match(tool.description, /download=true only after the user explicitly approves Apple's large iOS runtime download/);
+});
+
+test("companion RPC forwards session/signal and awaits stop", async t => {
+    const sessionId = "session-123";
+    const context = { signal: new AbortController().signal };
+    const stopping = deferred();
+    t.after(() => stopping.resolve());
+    let startCall;
+    let stopCall;
+    const harness = await createHarness({
+        start: async (id, options) => {
+            startCall = { id, options };
+            return { origin };
+        },
+        stop: id => {
+            stopCall = id;
+            return stopping.promise;
+        },
+    });
+
+    assert.deepEqual(await harness.handlers.companionStart({ sessionId }, context), { origin });
+    assert.equal(startCall.id, sessionId);
+    assert.deepEqual(Object.keys(startCall.options), ["signal"]);
+    assert.equal(startCall.options.signal, context.signal);
+
+    let settled = false;
+    const stopped = harness.handlers.companionStop({ sessionId }, context).then(value => {
+        settled = true;
+        return value;
+    });
+    await Promise.resolve();
+    assert.equal(stopCall, sessionId);
+    assert.equal(settled, false);
+    stopping.resolve();
+    assert.deepEqual(await stopped, {});
+});
+
+test("cleanup disposes registrations, stops browsers then installs, and awaits companions", async t => {
+    const events = [];
+    const stopAllStarted = deferred();
+    const stopAllReleased = deferred();
+    t.after(() => stopAllReleased.resolve());
+    const harness = await createHarness({
+        stopBrowsers: () => events.push("stopBrowsers"),
+        stopInstalls: () => events.push("stopInstalls"),
+        stopAll: () => {
+            events.push("stopAll:start");
+            stopAllStarted.resolve();
+            return stopAllReleased.promise.then(() => events.push("stopAll:end"));
+        },
+    }, events);
+
+    let cleaned = false;
+    const cleaning = harness.cleanup().then(() => {
+        cleaned = true;
+    });
+    await within(stopAllStarted.promise, "cleanup stopAll");
+    assert.deepEqual(events, ["tools.dispose", "rpc.dispose", "stopBrowsers", "stopInstalls", "stopAll:start"]);
+    assert.equal(cleaned, false);
+
+    stopAllReleased.resolve();
+    await within(cleaning, "cleanup completion");
+    assert.equal(cleaned, true);
+    assert.deepEqual(events, [
+        "tools.dispose",
+        "rpc.dispose",
+        "stopBrowsers",
+        "stopInstalls",
+        "stopAll:start",
+        "stopAll:end",
+    ]);
+});

@@ -6,8 +6,8 @@ import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { setup } from "./setup-ios.js";
 
-const type = "com.apple.CoreSimulator.SimDeviceType.iPhone-13-mini";
-const name = "Device Lab — iPhone 13 mini";
+const type = "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro";
+const name = "Device Lab — iPhone 16 Pro";
 const udid = "123e4567-e89b-42d3-a456-426614174000";
 
 async function scratch(t) {
@@ -20,56 +20,74 @@ function logger(messages) {
     return { log: message => messages.push(message), error: message => messages.push(message) };
 }
 
+function runtime(available = true) {
+    return {
+        isAvailable: available,
+        identifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-3",
+        name: "iOS 27.3",
+        version: "27.3",
+        supportedDeviceTypes: [{ identifier: type, name: "iPhone 16 Pro" }],
+    };
+}
+
 test("missing optional runtime gives recovery guidance without creating files", async t => {
     const target = await scratch(t);
     const messages = [];
     const calls = [];
-    const ok = setup({
+    const ok = await setup({
         idFile: target,
+        deviceType: type,
         log: logger(messages),
-        run: (...args) => {
+        run: async args => {
             calls.push(args);
-            return JSON.stringify({ runtimes: [{ isAvailable: false }] });
+            if (args[1] === "devices") return JSON.stringify({ devices: {} });
+            if (args[1] === "devicetypes") return JSON.stringify({ devicetypes: [] });
+            return JSON.stringify({ runtimes: [runtime(false)] });
         },
     });
     assert.equal(ok, false);
-    assert.deepEqual(calls, [["list", "runtimes", "--json"]]);
-    assert.match(messages[0], /Apple Simulator is optional/);
+    assert.deepEqual(calls, [
+        ["list", "devices", "available", "--json"],
+        ["list", "runtimes", "--json"],
+        ["list", "devicetypes", "--json"],
+    ]);
+    assert.match(messages[0], /Approve the iOS runtime download/);
     assert.match(messages[0], /Device emulation needs no iOS download/);
-    assert.match(messages[0], /npm run setup:ios/);
     await assert.rejects(stat(target), { code: "ENOENT" });
 });
 
-test("available runtime creates only the dedicated simulator and records its UDID", async t => {
+test("available runtime creates the selected model and records its UDID", async t => {
     const target = await scratch(t);
     const messages = [];
     const calls = [];
-    const runtime = {
-        isAvailable: true,
-        identifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-3",
-        name: "iOS 27.3",
-        version: "27.3",
-        supportedDeviceTypes: [{ identifier: type }],
-    };
+    let created = false;
     const options = {
         idFile: target,
+        deviceType: type,
         log: logger(messages),
-        run: (...args) => {
+        run: async args => {
             calls.push(args);
-            if (args[0] === "list") return JSON.stringify({ runtimes: [runtime] });
+            if (args[1] === "devices") return JSON.stringify({ devices: created ? {
+                [runtime().identifier]: [{ udid, name, state: "Shutdown", deviceTypeIdentifier: type }],
+            } : {} });
+            if (args[1] === "runtimes") return JSON.stringify({ runtimes: [runtime()] });
+            if (args[1] === "devicetypes") return JSON.stringify({ devicetypes: [] });
+            created = true;
             return udid;
         },
     };
-    assert.equal(setup(options), true);
+    assert.equal(await setup(options), true);
     assert.deepEqual(calls, [
+        ["list", "devices", "available", "--json"],
         ["list", "runtimes", "--json"],
-        ["create", name, type, runtime.identifier],
+        ["list", "devicetypes", "--json"],
+        ["create", name, type, runtime().identifier],
     ]);
     assert.equal(await readFile(target, "utf8"), `${udid}\n`);
     assert.equal((await stat(target)).mode & 0o777, 0o600);
-    assert.match(messages[0], /Created Device Lab — iPhone 13 mini on iOS 27.3/);
+    assert.match(messages[0], /Created Device Lab — iPhone 16 Pro on iOS 27.3/);
 
-    assert.equal(setup(options), true);
-    assert.equal(calls.length, 2, "an existing configuration should not create a duplicate");
-    assert.match(messages[1], /already has a simulator configured/);
+    assert.equal(await setup(options), true);
+    assert.equal(calls.filter(args => args[0] === "create").length, 1, "an existing configuration should not create a duplicate");
+    assert.match(messages[1], /Using Device Lab — iPhone 16 Pro/);
 });

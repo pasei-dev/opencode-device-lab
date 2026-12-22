@@ -98,15 +98,16 @@ async function main() {
         assert.equal(report.frame?.safari, true);
         assert.equal(report.frame?.url, url);
         assert.equal(report.capture, capture);
-        assert.ok(requests.some(request => request.url === "/" && /iPhone.*Safari/.test(request.userAgent ?? "")),
+        assert.ok(requests.some(request => request.url === "/" && /Safari/.test(request.userAgent ?? "")),
             "Safari did not request the loopback fixture.");
 
         const image = await readFile(capture);
         assert.ok(image.length >= 24 && image.subarray(0, 8).equals(signature), "Capture is not a PNG.");
         const width = image.readUInt32BE(16);
         const height = image.readUInt32BE(20);
-        assert.ok(width > 900, `PNG width ${width} should be greater than 900.`);
-        assert.ok(height > width, `PNG height ${height} should exceed width ${width}.`);
+        assert.ok(width > 0 && height > 0, `Invalid PNG dimensions ${width} × ${height}.`);
+        assert.equal(report.width, width);
+        assert.equal(report.height, height);
         const mode = (await stat(capture)).mode & 0o777;
         assert.equal(mode, 0o600, `Capture mode was ${mode.toString(8)}, expected 600.`);
         success = `Real Safari driver passed: PNG ${width} × ${height}; capture: ${capture}`;

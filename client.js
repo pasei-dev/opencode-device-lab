@@ -13,6 +13,21 @@ let busy = false;
 let lastReport;
 let scroll = 0;
 let scrolling = false;
+let actualSize;
+let inventory = { configured: null, devices: [], deviceTypes: [] };
+let inventoryBusy = false;
+let inventoryGeneration = 0;
+let setupBusy = false;
+let setupJob;
+let setupGeneration = 0;
+let selectingSimulator = false;
+let browserInstalled = null;
+let browserStatusBusy = false;
+let browserStatusPromise;
+let browserSetupBusy = false;
+let browserSetupJob;
+let browserSetupGeneration = 0;
+let browserRunPending = false;
 
 function report(data) {
     const text = JSON.stringify(data);
@@ -33,21 +48,57 @@ function fit() {
     phone.style.setProperty("--fit", Math.max(0, scale));
 }
 
+function simulatorStatus(text, error = false) {
+    const status = $("#simulator-status");
+    status.textContent = text;
+    status.dataset.error = String(error);
+    status.hidden = !standalone || config.mode !== "ios" || !text;
+}
+
+function chromiumStatus(text, error = false) {
+    const status = $("#browser-status");
+    status.textContent = text;
+    status.dataset.error = String(error);
+    status.hidden = !standalone || config.mode !== "emulate" || !text;
+}
+
 function sync() {
     const ios = config.mode === "ios";
+    const locked = busy || setupBusy || selectingSimulator || browserSetupBusy;
     for (const key of ["mode", "device", "cpu", "network"]) $("#" + key).value = String(config[key]);
-    for (const key of ["device", "cpu", "network", "rotate"]) $("#" + key).disabled = busy || ios;
+    for (const control of form.elements) control.disabled = locked;
+    for (const key of ["device", "cpu", "network", "rotate"]) $("#" + key).disabled = locked || ios;
     $("#show").hidden = !ios;
+    $("#skin").hidden = ios;
+    const simulatorControls = standalone && ios;
+    for (const selector of ["#simulator", "#simulator-model", "#setup-simulator"])
+        $(selector).hidden = !simulatorControls;
+    $("#simulator").value = config.simulator || "";
+    $("#simulator").disabled = locked || inventoryBusy || !inventory.devices.length;
+    $("#simulator-model").disabled = locked || inventoryBusy || !inventory.deviceTypes.length;
+    $("#setup-simulator").disabled = locked || inventoryBusy || !inventory.deviceTypes.length;
+    $("#cancel-simulator-install").hidden = !simulatorControls || !setupBusy;
+    $("#cancel-simulator-install").disabled = busy || selectingSimulator || browserSetupBusy;
+    const status = $("#simulator-status");
+    status.hidden = !simulatorControls || !status.textContent;
+    const browserControls = standalone && !ios;
+    $("#setup-browser").hidden = !browserControls || browserInstalled !== false || browserSetupBusy;
+    $("#setup-browser").disabled = locked || browserStatusBusy;
+    $("#cancel-browser-install").hidden = !browserControls || !browserSetupBusy;
+    $("#cancel-browser-install").disabled = busy || setupBusy || selectingSimulator;
+    const browserStatus = $("#browser-status");
+    browserStatus.hidden = !browserControls || !browserStatus.textContent;
 }
 
 function layout() {
     const ios = config.mode === "ios";
-    const [w, h] = devices[ios ? "mini" : config.device];
+    const landscape = !ios && config.landscape;
+    const [w, h] = ios ? (actualSize ?? [375, 812]) : devices[config.device];
     phone.dataset.device = ios ? "ios" : config.device;
-    phone.classList.toggle("landscape", config.landscape);
-    phone.classList.toggle("bare", config.bare);
-    phone.style.setProperty("--width", `${config.landscape ? h : w}px`);
-    phone.style.setProperty("--height", `${config.landscape ? w : h}px`);
+    phone.classList.toggle("landscape", landscape);
+    phone.classList.toggle("bare", ios || config.bare);
+    phone.style.setProperty("--width", `${landscape ? h : w}px`);
+    phone.style.setProperty("--height", `${landscape ? w : h}px`);
     $("#skin").textContent = config.bare ? "Show frame" : "Hide frame";
     frame.alt = ios ? "Safari in Apple Simulator" : "Emulated device preview";
     screen.setAttribute("aria-label", ios
@@ -57,12 +108,24 @@ function layout() {
     fit();
 }
 
+function updateActualSize(data) {
+    if (config.mode !== "ios" || !Number.isFinite(data.width) || !Number.isFinite(data.height)
+        || data.width <= 0 || data.height <= 0) return;
+    if (actualSize?.[0] === data.width && actualSize?.[1] === data.height) return;
+    actualSize = [data.width, data.height];
+    layout();
+}
+
 async function post(data) {
     const response = await fetch("/api", {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
     });
     const result = await response.json();
-    if (!response.ok) throw Error(result.error || "Preview unavailable");
+    if (!response.ok) {
+        const error = Error(result.error || "Preview unavailable");
+        if (result.code) error.code = result.code;
+        throw error;
+    }
     return result;
 }
 
@@ -124,6 +187,7 @@ async function refresh(run) {
         const data = await post({ action: "frame", id: run });
         if (id !== run) return;
         captureRetries = 0;
+        updateActualSize(data);
         const src = `data:image/${data.safari ? "png" : "jpeg"};base64,${data.image}`;
         if (frame.src !== src) frame.src = src;
         frame.hidden = false;
@@ -149,18 +213,49 @@ async function refresh(run) {
     }
 }
 
-async function apply(next, run) {
-    if (busy && run) return;
-    if (next.mode === "ios") next = { ...next, device: "mini", cpu: 1, network: "native", landscape: false };
-    config = { ...config, ...next };
-    layout();
-    if (!run || !config.url.trim()) return;
-    lock(true);
+function resetRun() {
     id = undefined;
     captureRetries = 0;
     scroll = 0;
     frame.hidden = true;
     $("#idle").hidden = false;
+}
+
+async function loadBrowserStatus() {
+    if (!standalone) return null;
+    if (browserStatusPromise) return browserStatusPromise;
+    browserStatusBusy = true;
+    sync();
+    browserStatusPromise = (async () => {
+        try {
+            const data = await post({ action: "browserStatus" });
+            browserInstalled = data.installed;
+            chromiumStatus(data.installed ? "Chromium is ready." :
+                "Chromium setup is required for Device emulation. Choose Set up Chromium.");
+            return browserInstalled;
+        } catch (error) {
+            chromiumStatus(`Couldn’t check Chromium: ${error.message}`, true);
+            throw error;
+        } finally {
+            browserStatusBusy = false;
+            browserStatusPromise = undefined;
+            sync();
+        }
+    })();
+    return browserStatusPromise;
+}
+
+async function apply(next, run) {
+    if (busy && run) return;
+    const changedMode = next.mode && next.mode !== config.mode;
+    const changedSimulator = next.simulator !== undefined && next.simulator !== config.simulator;
+    if (next.mode === "ios") next = { ...next, cpu: 1, network: "native", landscape: false };
+    if (changedMode || changedSimulator) actualSize = undefined;
+    config = { ...config, ...next };
+    layout();
+    if (!run || !config.url.trim()) return;
+    lock(true);
+    resetRun();
     $("#hint").textContent = config.mode === "ios" ? "Starting Safari…" : "Loading…";
     report({ busy: true });
     let url = config.url.trim();
@@ -169,11 +264,249 @@ async function apply(next, run) {
         url = (local ? "http://" : "https://") + url;
     }
     try {
+        if (standalone && config.mode === "emulate") {
+            if (browserInstalled === null) await loadBrowserStatus();
+            if (browserInstalled === false) {
+                const error = Error("Chromium setup is required for Device emulation. Choose Set up Chromium. Apple Simulator needs no Chromium download.");
+                error.code = "browser-missing";
+                throw error;
+            }
+        }
         const result = await post({ ...config, url, panel, action: "run" });
         id = result.id;
+        browserRunPending = false;
+        updateActualSize(result);
         refresh(id);
     } catch (error) {
+        const missing = standalone && config.mode === "emulate" && error.code === "browser-missing";
+        if (missing) {
+            browserInstalled = false;
+            browserRunPending = true;
+        }
         fail(error);
+        if (missing) chromiumStatus(error.message, true);
+    }
+}
+
+function renderInventory() {
+    const installed = $("#simulator");
+    installed.replaceChildren(new Option("Choose installed Simulator", ""));
+    for (const device of inventory.devices)
+        installed.add(new Option(`${device.name} · ${device.runtimeName}`, device.udid));
+    const models = $("#simulator-model");
+    const selected = models.value;
+    models.replaceChildren(new Option("Choose Simulator model", ""));
+    for (const type of inventory.deviceTypes) models.add(new Option(type.name, type.identifier));
+    models.value = inventory.deviceTypes.some(type => type.identifier === selected) ? selected : "";
+    sync();
+}
+
+async function loadInventory() {
+    const generation = ++inventoryGeneration;
+    inventoryBusy = true;
+    simulatorStatus("Loading installed Simulators…");
+    sync();
+    try {
+        const data = await post({ action: "simulators" });
+        if (generation !== inventoryGeneration || config.mode !== "ios") return false;
+        inventory = { configured: data.configured, devices: data.devices, deviceTypes: data.deviceTypes };
+        const selected = inventory.devices.find(device => device.udid === config.simulator)
+            || inventory.devices.find(device => device.udid === inventory.configured);
+        config.simulator = selected?.udid;
+        actualSize = undefined;
+        renderInventory();
+        simulatorStatus(selected ? `${selected.name} selected.` : inventory.devices.length
+            ? "Choose an installed Simulator or Set up iOS."
+            : "No installed Simulator. Choose a model and Set up iOS.");
+        return !!selected;
+    } finally {
+        if (generation === inventoryGeneration) {
+            inventoryBusy = false;
+            sync();
+        }
+    }
+}
+
+function simulatorError(error) {
+    const message = error.message || String(error);
+    simulatorStatus(message, true);
+    report({ error: message, busy: false });
+    sync();
+}
+
+async function chooseSimulator(udid) {
+    if (!udid) {
+        config.simulator = undefined;
+        actualSize = undefined;
+        resetRun();
+        layout();
+        $("#hint").textContent = "Choose an installed Simulator or Set up iOS.";
+        simulatorStatus($("#hint").textContent);
+        report({});
+        return;
+    }
+    selectingSimulator = true;
+    simulatorStatus("Selecting Simulator…");
+    sync();
+    try {
+        const device = await post({ action: "selectSimulator", udid });
+        config.simulator = device.udid;
+        inventory.configured = device.udid;
+        if (!inventory.devices.some(item => item.udid === device.udid)) inventory.devices.push(device);
+        actualSize = undefined;
+        renderInventory();
+        simulatorStatus(`${device.name} selected.`);
+        $("#hint").textContent = "";
+        report({});
+        if (config.url.trim()) await apply({}, true);
+    } catch (error) {
+        simulatorError(error);
+    } finally {
+        selectingSimulator = false;
+        sync();
+    }
+}
+
+async function setupSimulator() {
+    const models = $("#simulator-model");
+    const deviceType = models.value;
+    if (!deviceType) return simulatorError(Error("Choose a Simulator model."));
+    const name = models.selectedOptions[0].textContent;
+    if (!window.confirm(`Set up ${name} in Apple Simulator? If a compatible runtime is missing, Apple may download a large iOS runtime. This can use significant network data and disk space.`)) return;
+    const generation = ++setupGeneration;
+    setupBusy = true;
+    setupJob = undefined;
+    simulatorStatus("Starting Simulator setup…");
+    sync();
+    let device;
+    try {
+        const job = await post({ action: "installSimulator", deviceType, download: true });
+        if (generation !== setupGeneration) {
+            await post({ action: "cancelSimulatorInstall", id: job.id }).catch(() => {});
+            return;
+        }
+        setupJob = job.id;
+        simulatorStatus("Setting up iOS…");
+        sync();
+        for (;;) {
+            if (generation !== setupGeneration) return;
+            const current = await post({ action: "simulatorInstall", id: job.id });
+            if (generation !== setupGeneration) return;
+            if (current.state === "ready") {
+                device = current.device;
+                break;
+            }
+            if (current.state === "error") throw Error(current.error || "Simulator setup failed.");
+            await new Promise(resolve => setTimeout(resolve, 150));
+        }
+        if (!device?.udid) throw Error("Simulator setup returned no device.");
+    } catch (error) {
+        if (generation === setupGeneration) simulatorError(error);
+    } finally {
+        if (generation === setupGeneration) {
+            setupBusy = false;
+            setupJob = undefined;
+            sync();
+        }
+    }
+    if (device && generation === setupGeneration) await chooseSimulator(device.udid);
+}
+
+async function cancelSimulatorSetup() {
+    if (!setupBusy) return;
+    const job = setupJob;
+    const generation = ++setupGeneration;
+    setupBusy = false;
+    setupJob = undefined;
+    simulatorStatus(job ? "Cancelling Simulator setup…" : "Simulator setup cancelled.");
+    sync();
+    if (!job) return;
+    try {
+        await post({ action: "cancelSimulatorInstall", id: job });
+        if (generation === setupGeneration) simulatorStatus("Simulator setup cancelled.");
+    } catch (error) {
+        if (generation === setupGeneration) simulatorError(error);
+    } finally {
+        if (generation === setupGeneration) sync();
+    }
+}
+
+function browserError(error) {
+    const message = error.message || String(error);
+    chromiumStatus(message, true);
+    report({ error: message, busy: false });
+    sync();
+}
+
+async function setupBrowser() {
+    if (!standalone || config.mode !== "emulate" || browserSetupBusy) return;
+    const url = $("#url").value.trim();
+    if (!window.confirm("Download and set up Chromium for Device emulation? This is a large Chromium download and can use significant network data and disk space. Apple Simulator needs no Chromium download.")) return;
+    if (url) config.url = url;
+    browserRunPending = !!url;
+    const generation = ++browserSetupGeneration;
+    browserSetupBusy = true;
+    browserSetupJob = undefined;
+    chromiumStatus("Starting Chromium setup…");
+    sync();
+    let ready = false;
+    try {
+        const job = await post({ action: "installBrowser", download: true });
+        if (generation !== browserSetupGeneration) {
+            await post({ action: "cancelBrowserInstall", id: job.id }).catch(() => {});
+            return;
+        }
+        browserSetupJob = job.id;
+        chromiumStatus("Downloading Chromium…");
+        sync();
+        for (;;) {
+            if (generation !== browserSetupGeneration) return;
+            const current = await post({ action: "browserInstall", id: job.id });
+            if (generation !== browserSetupGeneration) return;
+            if (current.state === "ready") {
+                if (!current.browser?.installed) throw Error("Chromium setup finished but the browser is unavailable.");
+                browserInstalled = true;
+                ready = true;
+                break;
+            }
+            if (current.state === "error") throw Error(current.error || "Chromium setup failed.");
+            await new Promise(resolve => setTimeout(resolve, 150));
+        }
+    } catch (error) {
+        if (generation === browserSetupGeneration) browserError(error);
+    } finally {
+        if (generation === browserSetupGeneration) {
+            browserSetupBusy = false;
+            browserSetupJob = undefined;
+            sync();
+        }
+    }
+    if (ready && generation === browserSetupGeneration) {
+        chromiumStatus("Chromium is ready.");
+        const retry = browserRunPending && config.mode === "emulate" && config.url.trim();
+        browserRunPending = false;
+        if (retry) await apply({}, true);
+        else report({ busy: false });
+    }
+}
+
+async function cancelBrowserSetup() {
+    if (!browserSetupBusy) return;
+    const job = browserSetupJob;
+    const generation = ++browserSetupGeneration;
+    browserSetupBusy = false;
+    browserSetupJob = undefined;
+    browserRunPending = false;
+    chromiumStatus(job ? "Cancelling Chromium setup…" : "Chromium setup cancelled.");
+    sync();
+    if (!job) return;
+    try {
+        await post({ action: "cancelBrowserInstall", id: job });
+        if (generation === browserSetupGeneration) chromiumStatus("Chromium setup cancelled.");
+    } catch (error) {
+        if (generation === browserSetupGeneration) browserError(error);
+    } finally {
+        if (generation === browserSetupGeneration) sync();
     }
 }
 
@@ -238,17 +571,46 @@ if (standalone) {
     form.hidden = output.hidden = false;
     form.onsubmit = event => {
         event.preventDefault();
+        if (config.mode === "ios" && !config.simulator)
+            return simulatorError(Error("Choose an installed Simulator or Set up iOS."));
         apply({ url: $("#url").value }, true);
     };
-    for (const key of ["mode", "device", "cpu", "network"]) {
+    $("#mode").onchange = async event => {
+        const mode = event.target.value;
+        if (mode !== "ios") return apply({ mode }, !!config.url);
+        resetRun();
+        $("#hint").textContent = "Loading Simulators…";
+        apply({ mode }, false);
+        try {
+            const selected = await loadInventory();
+            if (config.mode !== "ios") return;
+            if (!selected) {
+                $("#hint").textContent = "Choose an installed Simulator or Set up iOS.";
+                return;
+            }
+            $("#hint").textContent = "";
+            if (config.url.trim()) await apply({}, true);
+        } catch (error) {
+            if (config.mode !== "ios") return;
+            $("#hint").textContent = "Couldn’t load Simulators";
+            simulatorError(error);
+        }
+    };
+    for (const key of ["device", "cpu", "network"]) {
         $("#" + key).onchange = event => {
             apply({ [key]: key === "cpu" ? Number(event.target.value) : event.target.value }, !!config.url);
         };
     }
+    $("#simulator").onchange = event => chooseSimulator(event.target.value);
+    $("#setup-simulator").onclick = setupSimulator;
+    $("#cancel-simulator-install").onclick = cancelSimulatorSetup;
+    $("#setup-browser").onclick = setupBrowser;
+    $("#cancel-browser-install").onclick = cancelBrowserSetup;
     $("#rotate").onclick = () => apply({ landscape: !config.landscape }, !!config.url);
     $("#skin").onclick = () => apply({ bare: !config.bare }, false);
     $("#show").onclick = () => command("show");
     report({});
+    loadBrowserStatus().catch(() => {});
 } else {
     // The page can load before CreateAsync returns the embed ID to Rune.
     const announce = () => window.opencode?.postMessage({ ready: true });

@@ -5,6 +5,7 @@ import { chmod, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { nodeBin } from "./runtime.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const profiles = { mini: [375, 812], se: [375, 667], pro: [402, 874], pixel: [412, 915] };
@@ -25,9 +26,12 @@ Options:
   --mode emulate|ios      Engine to drive (default: emulate).
   --device mini|se|pro|pixel
                           Emulated device (default: mini).
+  --simulator <udid>      Installed Apple Simulator (default: configured device).
   --cpu 1|4|6             CPU throttling (default: 1).
   --network native|4g     Network throttling (default: native).
   --landscape             Turn the emulated device sideways.
+  --download-browser     Explicit approval for a large Playwright Chromium
+                          download; emulation only (default: false).
   --action '<json>'       Action to run in order; repeat the flag to chain.
   --capture <path>        Also write the final frame there (JPEG, or PNG for iOS).
   --help                  Print this help and exit.
@@ -38,8 +42,9 @@ Actions:
   show. A flat object such as {"action":"tap","x":30,"y":40} works too.
 
 The iOS runtime and its download are optional and only needed for --mode ios.
-That mode accepts frame, wait, screenshot and show: Safari input happens in
-Apple Simulator, and benchmarks or throttling need --mode emulate.
+Use --simulator with any available device UDID. That mode accepts frame, wait,
+screenshot and show: Safari input happens in Apple Simulator, and benchmarks or
+throttling need --mode emulate.
 
 Output: one JSON object with ok, mode, width, height, results, frame and, with
 --capture, capture.`;
@@ -64,8 +69,8 @@ function invalid(message) {
 
 function parse(argv) {
     const options = {
-        mode: "emulate", device: "mini", cpu: "1", network: "native",
-        landscape: false, capture: "", actions: [], rest: [], help: false,
+        mode: "emulate", device: "mini", simulator: "", cpu: "1", network: "native",
+        landscape: false, downloadBrowser: false, capture: "", actions: [], rest: [], help: false,
     };
     for (let index = 0; index < argv.length; index++) {
         const argument = argv[index];
@@ -73,10 +78,12 @@ function parse(argv) {
             options.help = true;
         } else if (argument === "--landscape") {
             options.landscape = true;
+        } else if (argument === "--download-browser") {
+            options.downloadBrowser = true;
         } else if (!argument.startsWith("--")) {
             options.rest.push(argument);
         } else {
-            if (!["--mode", "--device", "--cpu", "--network", "--action", "--capture"].includes(argument))
+            if (!["--mode", "--device", "--simulator", "--cpu", "--network", "--action", "--capture"].includes(argument))
                 throw invalid(`Unknown option ${argument}. Run --help.`);
             const value = argv[++index];
             if (value === undefined) throw invalid(`${argument} needs a value.`);
@@ -173,26 +180,33 @@ function configure(options) {
     if (target.username || target.password) throw invalid("Remove credentials from the URL.");
     if (!["emulate", "ios"].includes(options.mode))
         throw invalid(`Unknown mode "${options.mode}". Use emulate or ios.`);
+    if (options.mode === "ios" && options.downloadBrowser)
+        throw invalid("--download-browser applies only to emulation; iOS needs no Chromium.");
     if (!profiles[options.device])
         throw invalid(`Unknown device "${options.device}". Use mini, se, pro or pixel.`);
     const cpu = Number(options.cpu);
     if (![1, 4, 6].includes(cpu)) throw invalid(`CPU must be 1, 4 or 6, not "${options.cpu}".`);
     if (!["native", "4g"].includes(options.network))
         throw invalid(`Network must be native or 4g, not "${options.network}".`);
-    if (options.mode === "ios" && (options.device !== "mini" || cpu !== 1
-        || options.network !== "native" || options.landscape))
-        throw invalid("iOS mode uses iPhone 13 mini at CPU 1 with native network in portrait. Use --mode emulate for other settings.");
+    if (options.mode !== "ios" && options.simulator)
+        throw invalid("--simulator requires --mode ios.");
+    if (options.mode === "ios" && options.device !== "mini")
+        throw invalid("--device applies to emulation. Use --simulator <udid> to choose an Apple Simulator.");
+    if (options.mode === "ios" && (cpu !== 1 || options.network !== "native" || options.landscape))
+        throw invalid("iOS mode uses full speed and the device's current orientation. Use --mode emulate for throttling or rotation.");
+    if (options.simulator && !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(options.simulator))
+        throw invalid(`Invalid Simulator UDID "${options.simulator}".`);
     const [width, height] = profiles[options.device];
     const viewport = options.landscape ? [height, width] : [width, height];
     return {
-        url: target.href, mode: options.mode, device: options.device, cpu,
-        network: options.network, landscape: options.landscape, capture: options.capture,
-        actions: options.actions.map(value => action(value, viewport, options.mode)),
+        url: target.href, mode: options.mode, device: options.device, simulator: options.simulator || undefined, cpu,
+        network: options.network, landscape: options.landscape, downloadBrowser: options.downloadBrowser,
+        capture: options.capture, actions: options.actions.map(value => action(value, viewport, options.mode)),
     };
 }
 
 function launch() {
-    const child = spawn(process.execPath, [join(here, "server.js"), "--managed"], {
+    const child = spawn(nodeBin, [join(here, "server.js"), "--managed"], {
         cwd: here, stdio: ["pipe", "pipe", "pipe"],
         env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH || "0" },
     });
@@ -264,6 +278,28 @@ async function call(origin, body) {
     return result;
 }
 
+async function ensureBrowser(origin, approved) {
+    const status = await call(origin, { action: "browserStatus" });
+    if (status.installed === true) return;
+    if (!approved)
+        throw Error("Chromium is not installed for Device emulation. Rerun with --download-browser only after explicit approval of the large Playwright Chromium download.");
+    let job = await call(origin, { action: "installBrowser", download: true });
+    try {
+        while (job.state === "running") {
+            await pause(250);
+            job = await call(origin, { action: "browserInstall", id: job.id });
+        }
+    } catch (error) {
+        if (job.state === "running")
+            await call(origin, { action: "cancelBrowserInstall", id: job.id }).catch(() => {});
+        throw error;
+    }
+    if (job.state === "error") throw Error(job.error || "Chromium installation failed.");
+    if (job.state !== "ready") throw Error(`Chromium installation returned unexpected state "${job.state}".`);
+    if (job.browser?.installed !== true)
+        throw Error("Chromium installation completed but the companion did not report an installed browser.");
+}
+
 const strip = ({ image, ...rest }) => rest;
 
 async function settle(origin, id) {
@@ -311,8 +347,9 @@ async function main(argv) {
     companion = child;
     try {
         const origin = await ready;
+        if (plan.mode === "emulate") await ensureBrowser(origin, plan.downloadBrowser);
         const run = await call(origin, {
-            action: "run", panel: randomUUID(), mode: plan.mode, device: plan.device,
+            action: "run", panel: randomUUID(), mode: plan.mode, device: plan.device, simulator: plan.simulator,
             cpu: plan.cpu, network: plan.network, landscape: plan.landscape, url: plan.url,
         });
         const results = [];
@@ -320,7 +357,7 @@ async function main(argv) {
         if (plan.mode === "emulate") await settle(origin, run.id);
         const final = await call(origin, { action: "frame", id: run.id, image: !!plan.capture });
         const output = {
-            ok: true, mode: run.mode ?? plan.mode, width: run.width, height: run.height,
+            ok: true, mode: run.mode ?? plan.mode, width: final.width ?? run.width, height: final.height ?? run.height,
             results, frame: strip(final),
         };
         if (plan.capture) {

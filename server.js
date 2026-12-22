@@ -7,6 +7,17 @@ import { createServer } from "node:http";
 import { chromium, devices } from "playwright";
 import { observe } from "./observe.js";
 import { cancelSafari } from "./ios.js";
+import { pngDimensions } from "./png.js";
+import { selectSimulator, simulatorInventory } from "./simulator.js";
+import { cancelSimulatorInstall, simulatorInstall, startSimulatorInstall, stopSimulatorInstalls } from "./jobs.js";
+import {
+    browserInstall,
+    browserStatus,
+    cancelBrowserInstall,
+    headlessShell,
+    startBrowserInstall,
+    stopBrowserInstalls,
+} from "./browser.js";
 
 const managed = process.argv.includes("--managed");
 const port = managed ? 0 : 41739;
@@ -28,6 +39,29 @@ const profiles = new Map([
 const previews = new Map();
 const starting = new Set();
 const runs = new Set();
+let browser;
+let browserStarting;
+
+async function getBrowser() {
+    if (browser?.isConnected()) return browser;
+    if (!browserStarting) {
+        browserStarting = chromium.launch({ chromiumSandbox: true, executablePath: headlessShell() }).then(instance => {
+            browser = instance;
+            instance.on("disconnected", stop);
+            return instance;
+        }).finally(() => {
+            browserStarting = undefined;
+        });
+    }
+    return browserStarting;
+}
+
+function missingBrowser() {
+    const error = Error("Chromium setup is required for Device emulation. Choose Set up Chromium in Device Lab or rerun drive.js with --download-browser after explicit approval. Apple Simulator needs no Chromium download.");
+    error.deviceLabCode = "browser-missing";
+    return error;
+}
+
 async function createPage({ device, landscape, cpu, network, url }) {
     const profile = profiles.get(device);
     if (!profile || ![1, 4, 6].includes(cpu) || !["native", "4g"].includes(network))
@@ -35,9 +69,11 @@ async function createPage({ device, landscape, cpu, network, url }) {
     const target = new URL(url);
     if (!["http:", "https:"].includes(target.protocol) || target.username || target.password)
         throw Error("Use an HTTP or HTTPS address without credentials.");
+    if (!(await browserStatus()).installed) throw missingBrowser();
+    const instance = await getBrowser();
     const { width, height } = profile.screen;
     const viewport = landscape ? { width: height, height: width } : { width, height };
-    const context = await browser.newContext({
+    const context = await instance.newContext({
         ...profile, viewport, screen: viewport, acceptDownloads: false,
     });
     try {
@@ -66,22 +102,25 @@ async function run(input) {
     const mode = input.mode ?? (input.device === "ios" ? "ios" : "emulate");
     const device = input.device === "ios" ? "mini" : input.device;
     if (!["emulate", "ios"].includes(mode)) throw Error("Invalid preview mode.");
-    if (mode === "ios" && (device !== "mini" || cpu !== 1 || network !== "native" || landscape))
-        throw Error("Apple Simulator uses iPhone 13 mini at full speed. Choose Device emulation for other settings.");
+    if (mode === "ios" && (cpu !== 1 || network !== "native" || landscape))
+        throw Error("Apple Simulator uses full speed and the device's current orientation. Choose Device emulation for throttling or rotation.");
+    if (input.simulator !== undefined && typeof input.simulator !== "string")
+        throw Error("Invalid Simulator UDID.");
+    const simulator = input.simulator || undefined;
     const previous = previews.get(panel);
     if (previous?.benchmarking) throw Error("Benchmark in progress.");
     if (previous) {
         previews.delete(panel);
         await previous.context.close();
     }
-    const config = { mode, device, url, cpu, network, landscape: !!landscape };
+    const config = { mode, device, url, cpu, network, landscape: !!landscape, simulator };
     const id = randomUUID();
     let preview;
     if (mode === "ios") {
         const { openSafari } = await import("./ios.js");
         if (stopping) throw Error("Device Lab is shutting down.");
-        const safari = await openSafari(url);
-        preview = { safari, context: safari, viewport: { width: 375, height: 812 } };
+        const safari = await openSafari(url, { udid: simulator });
+        preview = { safari, context: safari, viewport: { width: safari.width, height: safari.height } };
     } else {
         if (stopping) throw Error("Device Lab is shutting down.");
         preview = await createPage(config);
@@ -100,6 +139,23 @@ async function run(input) {
 
 async function handle(input) {
     if (stopping) throw Error("Device Lab is shutting down.");
+    if (input.action === "browserStatus") return browserStatus();
+    if (input.action === "installBrowser") {
+        if (input.download !== true) throw Error("Explicit Chromium download approval is required.");
+        return startBrowserInstall({ download: true });
+    }
+    if (input.action === "browserInstall") return browserInstall(input.id);
+    if (input.action === "cancelBrowserInstall") return cancelBrowserInstall(input.id);
+    if (input.action === "simulators") return simulatorInventory();
+    if (input.action === "installSimulator") {
+        if (typeof input.deviceType !== "string") throw Error("Choose a Simulator model.");
+        if (input.download !== undefined && typeof input.download !== "boolean")
+            throw Error("Simulator download approval must be a boolean.");
+        return startSimulatorInstall({ deviceType: input.deviceType, download: input.download ?? false });
+    }
+    if (input.action === "simulatorInstall") return simulatorInstall(input.id);
+    if (input.action === "cancelSimulatorInstall") return cancelSimulatorInstall(input.id);
+    if (input.action === "selectSimulator") return selectSimulator({ udid: input.udid });
     if (input.action === "run") {
         const { panel } = input;
         if (typeof panel !== "string" || !/^[a-f0-9-]{36}$/.test(panel)) throw Error("Invalid panel.");
@@ -134,8 +190,10 @@ async function handle(input) {
         if (input.action !== "frame")
             throw Error("Use Apple Simulator for Safari input. Benchmarks and throttling require Device emulation.");
         const image = input.image === false ? null : await safari.frame();
+        if (image) active.viewport = pngDimensions(image);
         return {
             ...(image ? { image: image.toString("base64") } : {}), safari: true,
+            width: active.viewport.width, height: active.viewport.height,
             url: active.config.url, generation: active.generation, mode: "ios",
         };
     }
@@ -230,12 +288,13 @@ const server = createServer(async (req, res) => {
         res.end(JSON.stringify(await handle(JSON.parse(body))));
     } catch (error) {
         res.writeHead(400, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: error.message.split("\n")[0] }));
+        res.end(JSON.stringify({
+            error: error.message.split("\n")[0],
+            ...(error.deviceLabCode ? { code: error.deviceLabCode } : {}),
+        }));
     }
 });
 
-const browser = await chromium.launch({ chromiumSandbox: true });
-browser.on("disconnected", stop);
 setInterval(() => {
     for (const [panel, active] of previews) {
         if (active.benchmarking || starting.has(panel) || Date.now() - active.lastSeen <= 120000) continue;
@@ -248,13 +307,17 @@ async function stop() {
     if (stopping) return;
     stopping = true;
     cancelSafari();
+    const installsStopped = Promise.all([stopSimulatorInstalls(), stopBrowserInstalls()]);
     process.stdin.destroy();
     if (server.listening) {
         server.close();
         server.closeAllConnections();
     }
     await Promise.allSettled([...previews.values()].map(item => item.context.close()));
-    if (browser.isConnected()) await browser.close();
+    await browserStarting?.catch(() => {});
+    if (browser?.isConnected()) await browser.close();
+    browser = undefined;
+    await installsStopped;
     await Promise.allSettled([...runs]);
 }
 server.on("error", error => {

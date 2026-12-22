@@ -66,7 +66,11 @@ test("shutdown during Safari replacement does not open another preview", { timeo
         "--managed",
     ], {
         cwd: here,
-        env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: "0" },
+        env: {
+            ...process.env,
+            PLAYWRIGHT_BROWSERS_PATH: "0",
+            DEVICE_LAB_CHROMIUM_EXECUTABLE: join(here, "missing-test-chromium"),
+        },
         stdio: ["pipe", "pipe", "pipe", "ipc"],
     });
     let stdout = "";
@@ -132,16 +136,32 @@ test("shutdown during Safari replacement does not open another preview", { timeo
         url: target,
         mode: "ios",
         device: "ios",
+        simulator: "",
         cpu: 1,
         network: "native",
         landscape: false,
     };
+    const browser = await within(post(origin, { action: "browserStatus" }), 5000, "browser status");
+    assert.equal(browser.status, 200);
+    assert.deepEqual(browser.body, { installed: false });
+    const emulation = await within(post(origin, {
+        action: "run", panel, url: target, mode: "emulate", device: "mini",
+        cpu: 1, network: "native", landscape: false,
+    }), 5000, "emulation without Chromium");
+    assert.equal(emulation.status, 400);
+    assert.equal(emulation.body.code, "browser-missing");
+    assert.match(emulation.body.error, /Choose Set up Chromium/);
+
     const first = await within(post(origin, input), 5000, "first public run");
     assert.equal(first.status, 200);
     assert.equal(first.body.mode, "ios");
     assert.equal(first.body.width, 375);
     assert.equal(first.body.height, 812);
     assert.match(first.body.id, /^[a-f0-9-]{36}$/);
+    const rotated = await within(post(origin, { action: "frame", id: first.body.id }), 5000, "rotated Safari frame");
+    assert.equal(rotated.status, 200);
+    assert.equal(rotated.body.width, 812);
+    assert.equal(rotated.body.height, 375);
 
     const replacement = post(origin, input).then(
         response => ({ response }),
@@ -170,6 +190,9 @@ test("shutdown during Safari replacement does not open another preview", { timeo
     assert.equal(opens.length, 1, "Replacement called openSafari again during shutdown.");
     assert.equal(opens[0].call, 1);
     assert.equal(opens[0].url, target);
+    assert.equal(opens[0].udid, undefined);
     assert.equal(messages.filter(message => message?.type === "cancelSafari").length, 1);
     assert.equal(messages.filter(message => message?.type === "close").length, 1);
+    assert.equal(messages.filter(message => message?.type === "launch").length, 0,
+        "Missing Chromium or iOS mode must not launch Chromium.");
 });

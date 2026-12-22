@@ -6,6 +6,10 @@ module.exports = plugin.defineWindow((ctx) => {
     const Layout = ctx.GetService("Layout");
     const Sessions = ctx.GetService("Sessions");
     const Theme = ctx.GetService("Theme");
+    const Server = ctx.GetService("Server");
+    const Dialog = ctx.GetService("Dialog");
+    const App = ctx.GetService("App");
+    const legacy = !!App.Arg("plugin-dir");
     const changed = ctx.CreateSignal();
     const panels = new Map();
     const pending = new Map();
@@ -27,6 +31,15 @@ module.exports = plugin.defineWindow((ctx) => {
             { value: "native", label: "Full speed" }, { value: "4g", label: "4G · 100 ms" },
         ] },
     };
+
+    async function rpc(method, input = {}, timeout = 30) {
+        const response = await Server.RpcAsync("device-lab", method, input, { timeout, server: "local" });
+        const body = response.json;
+        if (!response.ok) {
+            throw Error(body?.error?.message || body?.message || response.error || `Device Lab ${method} failed.`);
+        }
+        return body?.output ?? body?.data?.output ?? {};
+    }
 
     function send(state, run) {
         const ok = Embeds.PostMessage(state.embed, {
@@ -121,72 +134,262 @@ module.exports = plugin.defineWindow((ctx) => {
         }
     }
 
+    function stopPanelCompanion(state) {
+        if (state?.rpc) task.spawn(() => rpc("companionStop", { sessionId: state.sessionId }).catch(() => {}));
+        else stopChild(state?.child);
+    }
+
     function dispose(sessionId) {
         const state = panels.get(sessionId);
         panels.delete(sessionId);
         pending.delete(sessionId);
         if (state?.embed) Embeds.Close(state.embed);
-        stopChild(state?.child);
+        if (state?.installJob) {
+            const job = state.installJob;
+            state.cancelled = true;
+            task.spawn(() => rpc("cancelSimulatorInstall", { id: job }).catch(() => {}));
+        }
+        if (state?.browserJob) {
+            const job = state.browserJob;
+            state.browserCancelled = true;
+            task.spawn(() => rpc("cancelBrowserInstall", { id: job }).catch(() => {}));
+        }
+        stopPanelCompanion(state);
     }
     ctx.Disposing.Connect(() => {
         for (const sessionId of panels.keys()) dispose(sessionId);
     });
+
+    async function openEmbed(state, origin) {
+        if (panels.get(state.sessionId) !== state) return;
+        try {
+            const id = await Embeds.CreateAsync({
+                url: origin + "#rune", title: "Device Lab", backgroundColor: "bg-weak",
+            });
+            if (panels.get(state.sessionId) !== state) return Embeds.Close(id);
+            state.embed = id;
+            state.message = "";
+        } catch (error) {
+            state.message = error.message || String(error);
+            stopPanelCompanion(state);
+        }
+        changed.Fire();
+    }
+
+    function legacyConnect(state) {
+        const child = Process.Spawn({
+            program: "/bin/sh",
+            args: ["-c", 'cd -P "$HOME/Library/Application Support/rune-opencode/plugins/device-lab" && cd .. && exec node server.js --managed'],
+            env: { PLAYWRIGHT_BROWSERS_PATH: "0", PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" },
+            keepStdin: true,
+        });
+        state.child = child;
+        let output = "";
+        let opened = false;
+        child.Output.Connect((stream, text) => {
+            if (opened || stream !== "stdout" || panels.get(state.sessionId) !== state) return;
+            output += text;
+            const match = output.match(/Device Lab: (http:\/\/127\.0\.0\.1:\d+\/)/);
+            if (!match) return;
+            opened = true;
+            task.spawn(() => openEmbed(state, match[1]));
+        });
+        child.Exited.Connect(() => {
+            if (panels.get(state.sessionId) !== state) return;
+            state.ready = false;
+            state.testing = false;
+            state.message ||= "Companion stopped. Check Node and Playwright.";
+            changed.Fire();
+        });
+    }
 
     function connect(sessionId) {
         if (panels.has(sessionId)) return;
         const address = pending.get(sessionId) || "";
         pending.delete(sessionId);
         const state = {
-            embed: "", message: "", editor: ctx.CreateEditor(address),
-            config: { mode: "emulate", device: "mini", cpu: 1, network: "native", landscape: false, bare: false, url: address },
+            sessionId, embed: "", message: "", editor: ctx.CreateEditor(address),
+            config: { mode: "emulate", device: "mini", simulator: "", cpu: 1, network: "native", landscape: false, bare: false, url: address },
+            simulators: [], deviceTypes: [], installing: false, installJob: "", cancelled: false,
+            browserInstalled: null, browserInstalling: false, browserJob: "", browserCancelled: false, rpc: false,
             ready: false, busy: false, testing: false, error: "",
         };
         panels.set(sessionId, state);
         try {
             if (!Embeds.Available()) throw Error("Web embeds are unavailable in this build.");
-            const child = Process.Spawn({
-                program: "/bin/sh",
-                args: ["-c", 'cd -P "$HOME/Library/Application Support/rune-opencode/plugins/device-lab" && cd .. && exec node server.js --managed'],
-                env: { PLAYWRIGHT_BROWSERS_PATH: "0", PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" },
-                keepStdin: true,
-            });
-            state.child = child;
-            let output = "";
-            let opened = false;
-            child.Output.Connect(async (stream, text) => {
-                if (opened || stream !== "stdout" || panels.get(sessionId) !== state) return;
-                output += text;
-                const match = output.match(/Device Lab: (http:\/\/127\.0\.0\.1:\d+\/)/);
-                if (!match) return;
-                opened = true;
-                try {
-                    const id = await Embeds.CreateAsync({
-                        url: match[1] + "#rune", title: "Device Lab", backgroundColor: "bg-weak",
-                    });
-                    if (panels.get(sessionId) !== state) return Embeds.Close(id);
-                    state.embed = id;
-                } catch (error) {
-                    state.message = String(error);
-                    stopChild(child);
-                }
-                changed.Fire();
-            });
-            child.Exited.Connect(() => {
-                if (panels.get(sessionId) !== state) return;
-                state.ready = false;
-                state.testing = false;
-                state.message ||= "Companion stopped. Check Node and Playwright.";
-                changed.Fire();
-            });
+            if (legacy) {
+                legacyConnect(state);
+            } else {
+                task.spawn(async () => {
+                    try {
+                        const { origin } = await rpc("companionStart", { sessionId }, 90);
+                        state.rpc = true;
+                        if (panels.get(sessionId) !== state) {
+                            await rpc("companionStop", { sessionId }).catch(() => {});
+                            return;
+                        }
+                        await openEmbed(state, origin);
+                        await refreshBrowser(state);
+                    } catch (error) {
+                        if (panels.get(sessionId) !== state) return;
+                        state.message = error.message || String(error);
+                        changed.Fire();
+                    }
+                });
+            }
         } catch (error) {
-            state.message = String(error);
+            state.message = error.message || String(error);
         }
         changed.Fire();
     }
 
+    async function refreshBrowser(state) {
+        const status = await rpc("browserStatus");
+        if (panels.get(state.sessionId) !== state) return;
+        state.browserInstalled = status.installed;
+        changed.Fire();
+    }
+
+    async function refreshSimulators(state) {
+        const inventory = await rpc("simulators");
+        if (panels.get(state.sessionId) !== state) return;
+        state.simulators = inventory.devices ?? [];
+        state.deviceTypes = inventory.deviceTypes ?? [];
+        const selected = state.config.simulator || "";
+        if (!state.simulators.some(device => device.udid.toUpperCase() === selected.toUpperCase())) {
+            const configured = state.simulators.find(device => device.udid.toUpperCase() === inventory.configured);
+            state.config.simulator = configured?.udid ?? "";
+        }
+        changed.Fire();
+    }
+
+    async function cancelBrowserSetup(state) {
+        state.browserCancelled = true;
+        if (!state.browserJob) {
+            changed.Fire();
+            return;
+        }
+        try {
+            await rpc("cancelBrowserInstall", { id: state.browserJob });
+        } catch (error) {
+            if (panels.get(state.sessionId) === state)
+                Toast.Error("Device Lab", error.message || String(error));
+        }
+    }
+
+    async function setupBrowser(state) {
+        if (state.browserInstalling) return;
+        state.browserInstalling = true;
+        state.browserCancelled = false;
+        state.browserJob = "";
+        state.error = "";
+        changed.Fire();
+        try {
+            const approved = await Dialog.ConfirmAsync({
+                title: "Download Chromium for Device emulation?",
+                body: "This large Playwright download uses significant network data and disk space. Nothing downloads without your approval. Apple Simulator does not need Chromium.",
+                confirmLabel: "Download Chromium",
+            });
+            if (!approved || state.browserCancelled || panels.get(state.sessionId) !== state) return;
+            let job = await rpc("installBrowser", { download: true });
+            state.browserJob = job.id;
+            if (state.browserCancelled || panels.get(state.sessionId) !== state) {
+                await rpc("cancelBrowserInstall", { id: job.id }).catch(() => {});
+                return;
+            }
+            while (job.state === "running" && !state.browserCancelled && panels.get(state.sessionId) === state) {
+                await task.wait(1);
+                if (state.browserCancelled || panels.get(state.sessionId) !== state) return;
+                job = await rpc("browserInstall", { id: job.id });
+            }
+            if (state.browserCancelled || panels.get(state.sessionId) !== state) return;
+            if (job.state !== "ready") throw Error(job.error || "Chromium setup failed.");
+            if (!job.browser?.installed) throw Error("Chromium setup returned no installed browser.");
+            state.browserInstalled = true;
+            Toast.Info("Device Lab", "Chromium is ready for Device emulation.");
+            if (state.ready && state.config.url && state.config.mode !== "ios") send(state, true);
+        } catch (error) {
+            if (!state.browserCancelled && panels.get(state.sessionId) === state) {
+                state.error = error.message || String(error);
+                Toast.Error("Device Lab", state.error);
+            }
+        } finally {
+            state.browserInstalling = false;
+            state.browserJob = "";
+            if (panels.get(state.sessionId) === state) changed.Fire();
+        }
+    }
+
+    async function cancelIOS(state) {
+        state.cancelled = true;
+        if (!state.installJob) {
+            changed.Fire();
+            return;
+        }
+        try {
+            await rpc("cancelSimulatorInstall", { id: state.installJob });
+        } catch (error) {
+            if (panels.get(state.sessionId) === state)
+                Toast.Error("Device Lab", error.message || String(error));
+        }
+    }
+
+    async function setupIOS(state) {
+        if (state.installing) return;
+        state.installing = true;
+        state.cancelled = false;
+        state.installJob = "";
+        state.error = "";
+        changed.Fire();
+        try {
+            await refreshSimulators(state);
+            if (state.cancelled || panels.get(state.sessionId) !== state) return;
+            const deviceType = await Dialog.SelectAsync({
+                title: "Choose an iOS Simulator model",
+                body: "Device Lab can create any model supported by Apple’s iOS runtimes.",
+                options: state.deviceTypes.map(type => ({ value: type.identifier, label: type.name })),
+                placeholder: "Search models",
+            });
+            if (!deviceType || state.cancelled || panels.get(state.sessionId) !== state) return;
+            const type = state.deviceTypes.find(item => item.identifier === deviceType);
+            const approved = await Dialog.ConfirmAsync({
+                title: `Set up ${type?.name ?? "Simulator"}?`,
+                body: "Device Lab will create and select this Simulator. If no compatible runtime is installed, Apple’s large iOS runtime will be downloaded.",
+                confirmLabel: "Set up iOS",
+            });
+            if (!approved || state.cancelled || panels.get(state.sessionId) !== state) return;
+            let job = await rpc("installSimulator", { deviceType, download: true });
+            state.installJob = job.id;
+            if (state.cancelled || panels.get(state.sessionId) !== state) {
+                await rpc("cancelSimulatorInstall", { id: job.id }).catch(() => {});
+                return;
+            }
+            while (job.state === "running" && !state.cancelled && panels.get(state.sessionId) === state) {
+                await task.wait(1);
+                if (state.cancelled || panels.get(state.sessionId) !== state) return;
+                job = await rpc("simulatorInstall", { id: job.id });
+            }
+            if (state.cancelled || panels.get(state.sessionId) !== state) return;
+            if (job.state !== "ready") throw Error(job.error || "Simulator setup failed.");
+            state.config.simulator = job.device.udid;
+            await refreshSimulators(state);
+            Toast.Info("Device Lab", `${job.device.name} is ready.`);
+            if (state.ready && state.config.url) send(state, true);
+        } catch (error) {
+            if (!state.cancelled && panels.get(state.sessionId) === state) {
+                state.error = error.message || String(error);
+                Toast.Error("Device Lab", state.error);
+            }
+        } finally {
+            state.installing = false;
+            state.installJob = "";
+            if (panels.get(state.sessionId) === state) changed.Fire();
+        }
+    }
+
     function toolbar(view, state, width) {
         const config = state.config;
-        const locked = !state.ready || state.busy || state.testing;
+        const locked = !state.ready || state.busy || state.testing || state.installing || state.browserInstalling;
         const ios = config.mode === "ios";
         const command = action => Embeds.PostMessage(state.embed, { action });
         const icon = (name, label, action, pressed = false, disabled = locked) => ui.iconButton({
@@ -195,10 +398,41 @@ module.exports = plugin.defineWindow((ctx) => {
             helpSide: "top", onPress: disabled ? undefined : view.Handler(action),
         });
         function change(key, value) {
-            if (state.busy || state.testing || config[key] === value) return;
+            if (state.busy || state.testing || state.installing || state.browserInstalling || config[key] === value) return;
             config[key] = value;
-            if (key === "mode" && value === "ios")
+            if (key === "simulator") {
+                changed.Fire();
+                task.spawn(async () => {
+                    try {
+                        if (value) await rpc("selectSimulator", { udid: value });
+                    } catch (error) {
+                        if (!legacy) {
+                            state.error = error.message || String(error);
+                            changed.Fire();
+                            return;
+                        }
+                    }
+                    if (state.ready && config.url) send(state, true);
+                });
+                return;
+            }
+            if (key === "mode" && value === "ios") {
                 Object.assign(config, { device: "mini", cpu: 1, network: "native", landscape: false });
+                changed.Fire();
+                task.spawn(async () => {
+                    try {
+                        await refreshSimulators(state);
+                    } catch (error) {
+                        if (!legacy) {
+                            state.error = error.message || String(error);
+                            changed.Fire();
+                            return;
+                        }
+                    }
+                    if (state.ready && config.url) send(state, true);
+                });
+                return;
+            }
             if (state.ready) send(state, key !== "bare" && !!config.url);
             else changed.Fire();
         }
@@ -206,7 +440,7 @@ module.exports = plugin.defineWindow((ctx) => {
             const unavailable = ios && key !== "device";
             return ui.select({
                 key: `device-lab-${key}`, ...menus[key], value: String(config[key]),
-                disabled: !!(state.busy || state.testing || unavailable), minW: 0,
+                disabled: !!(state.busy || state.testing || state.installing || state.browserInstalling || unavailable), minW: 0,
                 w: { device: 132, cpu: 86, network: 116 }[key],
                 help: unavailable ? "Applies to Device emulation, not Apple Simulator" : {
                     device: "Change emulated device and reload",
@@ -241,24 +475,46 @@ module.exports = plugin.defineWindow((ctx) => {
                 config.url ? "Reload address" : "Open address", open),
             icon("download", "Save PNG to Downloads", () => command("screenshot"), false, locked || !state.live),
         ];
-        const device = ios ? ui.text("iPhone 13 mini · Safari", {
+        const device = ios ? (state.simulators.length ? ui.select({
+            key: "device-lab-ios-device", label: "Simulator", value: config.simulator,
+            options: [{ value: "", label: "Choose Simulator" }, ...state.simulators.map(item => ({ value: item.udid, label: item.name }))],
+            disabled: !!(state.busy || state.testing || state.installing || state.browserInstalling), minW: 0, w: 156,
+            help: "Choose any installed iOS Simulator and reload",
+            onChange: view.Handler(event => change("simulator", event.value)),
+        }) : ui.text("No Simulator set up", {
             key: "device-lab-ios-device", size: 12, w: 132, truncate: true,
-            help: "Real Safari in Apple’s dedicated Simulator",
-        }) : select("device");
+            help: "Use Set up iOS to choose a model",
+        })) : select("device");
         const mode = ui.button({
             key: "device-lab-mode", text: "Apple Simulator", label: ios ? "Apple Simulator, selected" : "Apple Simulator",
             size: "small", variant: ios ? "contrast" : "ghost", pressed: ios,
-            disabled: !!(state.busy || state.testing),
+            disabled: !!(state.busy || state.testing || state.installing || state.browserInstalling),
             help: ios ? "Leave Apple Simulator and return to Device emulation"
-                : "Optional real Safari on iPhone 13 mini · requires an Xcode iOS runtime",
+                : "Optional real Safari on any iOS Simulator model",
             onPress: view.Handler(() => change("mode", ios ? "emulate" : "ios")),
         });
-        const limits = [select("cpu"), select("network"), ...(ios ? [ui.button({
-            key: "device-lab-open-simulator", text: "Open Simulator", size: "small", variant: "ghost",
-            disabled: locked || !state.live,
-            help: "Interact with Safari in Apple’s Simulator",
-            onPress: view.Handler(() => command("show")),
-        })] : [])];
+        const limits = [select("cpu"), select("network"),
+            ...(!ios && state.browserInstalled === false ? [ui.button({
+                key: "device-lab-setup-browser",
+                text: state.browserInstalling ? "Cancel Chromium setup" : "Set up Chromium",
+                size: "small", variant: "ghost", disabled: !!(state.busy || state.testing),
+                help: state.browserInstalling ? "Cancel the running Chromium download" : "Approve the Playwright Chromium download for Device emulation",
+                onPress: view.Handler(() => state.browserInstalling ? cancelBrowserSetup(state) : setupBrowser(state)),
+            })] : []),
+            ...(ios ? [
+            ui.button({
+                key: "device-lab-setup-ios", text: state.installing ? "Cancel iOS setup" : "Set up iOS",
+                size: "small", variant: "ghost", disabled: !!(state.busy || state.testing),
+                help: state.installing ? "Cancel the running Simulator installation" : "Choose a model and install its runtime if needed",
+                onPress: view.Handler(() => state.installing ? cancelIOS(state) : setupIOS(state)),
+            }),
+            ui.button({
+                key: "device-lab-open-simulator", text: "Open Simulator", size: "small", variant: "ghost",
+                disabled: locked || !state.live,
+                help: "Interact with Safari in Apple’s Simulator",
+                onPress: view.Handler(() => command("show")),
+            }),
+        ] : [])];
         const row = children => ui.row({ w: "full", minW: 0, align: "center", gap: 4 }, children);
         const rows = width >= 1000 ? [row([...address, device, mode, ...frame, ...limits])]
             : width >= 700 ? [row(address), row([device, mode, ...frame, ...limits])]

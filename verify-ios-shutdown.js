@@ -10,8 +10,6 @@ import { leaseSimulator } from "./ios.js";
 const here = dirname(fileURLToPath(import.meta.url));
 const idFile = process.env.DEVICE_LAB_SIMULATOR_ID_FILE || new URL(".simulator-id", import.meta.url);
 const maximum = 32 * 1024 * 1024;
-const name = "Device Lab — iPhone 13 mini";
-const type = "com.apple.CoreSimulator.SimDeviceType.iPhone-13-mini";
 const fixture = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
     <title>Device Lab Safari interruption fixture</title><script src="/slow.js"></script>`;
 let udid;
@@ -57,8 +55,6 @@ async function prepareDevice() {
         throw Error("Invalid UDID in the simulator ID file.");
     udid = configured;
     const device = await currentDevice();
-    if (device.name !== name || device.deviceTypeIdentifier !== type)
-        throw Error(`The configured Simulator must be exactly "${name}" (${type}).`);
     udid = device.udid;
     initialState = device.state;
 }
@@ -74,7 +70,7 @@ function exitDetail(result) {
 }
 
 function startDriver(url) {
-    const child = spawn(process.execPath, [join(here, "drive.js"), url, "--mode", "ios"], {
+    const child = spawn(process.execPath, [join(here, "drive.js"), url, "--mode", "ios", "--simulator", udid], {
         cwd: here,
         detached: true,
         stdio: ["ignore", "pipe", "pipe"],

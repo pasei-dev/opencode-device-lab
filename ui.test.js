@@ -6,25 +6,26 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { chromium } from "playwright";
 
-test("standalone controls separate emulation from the optional Apple Simulator", { timeout: 60000 }, async t => {
+process.env.PLAYWRIGHT_BROWSERS_PATH ||= "0";
+const { chromium } = await import("playwright");
+
+const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+const model = (name, suffix) => ({
+    identifier: `com.apple.CoreSimulator.SimDeviceType.${suffix}`,
+    name,
+});
+function fakeDevice(number, name, deviceTypeIdentifier) {
+    return {
+        udid: `00000000-0000-0000-0000-${String(number).padStart(12, "0")}`,
+        name, state: "Shutdown", deviceTypeIdentifier,
+        runtimeIdentifier: "com.apple.CoreSimulator.SimRuntime.iOS-18-0", runtimeName: "iOS 18.0",
+    };
+}
+
+async function startCompanion(t) {
     const directory = await mkdtemp(join(tmpdir(), "device-lab-ui-"));
     t.after(() => rm(directory, { recursive: true, force: true }));
-    const fixture = createServer((request, response) => {
-        response.setHeader("Content-Type", "text/html");
-        response.end(`<meta name="viewport" content="width=device-width, initial-scale=1">
-            <style>body{margin:0}button{width:420px;height:80px}</style>
-            <button onclick="this.style.width='200px';document.querySelector('input').focus()">Tap</button>
-            <form action="/search"><input name="q"></form>`);
-    });
-    fixture.listen(0, "127.0.0.1");
-    await once(fixture, "listening");
-    t.after(() => {
-        fixture.closeAllConnections();
-        fixture.close();
-    });
-
     const companion = spawn(process.execPath, ["server.js", "--managed"], {
         stdio: ["pipe", "pipe", "inherit"],
         env: {
@@ -42,10 +43,62 @@ test("standalone controls separate emulation from the optional Apple Simulator",
         once(companion.stdout, "data"),
         once(companion, "exit").then(() => { throw Error("Device Lab failed to start."); }),
     ]);
-    const origin = new URL(ready.toString().trim().split(" ").at(-1)).origin;
+    return new URL(ready.toString().trim().split(" ").at(-1)).origin;
+}
+
+async function openPage(t) {
     const browser = await chromium.launch({ chromiumSandbox: true });
     t.after(() => browser.close());
-    const page = await browser.newPage({ viewport: { width: 1000, height: 800 } });
+    return browser.newPage({ viewport: { width: 1000, height: 800 } });
+}
+
+async function mockApi(page, responder) {
+    const requests = [];
+    await page.route("**/api", async route => {
+        const input = route.request().postDataJSON();
+        requests.push(input);
+        const reply = await responder(input);
+        if (!reply) return route.continue();
+        return route.fulfill({
+            status: reply.status ?? 200, contentType: "application/json", body: JSON.stringify(reply.body),
+        });
+    });
+    return requests;
+}
+
+test("standalone controls separate emulation from the optional Apple Simulator", { timeout: 60000 }, async t => {
+    const fixture = createServer((request, response) => {
+        response.setHeader("Content-Type", "text/html");
+        response.end(`<meta name="viewport" content="width=device-width, initial-scale=1">
+            <style>body{margin:0}button{width:420px;height:80px}</style>
+            <button onclick="this.style.width='200px';document.querySelector('input').focus()">Tap</button>
+            <form action="/search"><input name="q"></form>`);
+    });
+    fixture.listen(0, "127.0.0.1");
+    await once(fixture, "listening");
+    t.after(() => {
+        fixture.closeAllConnections();
+        fixture.close();
+    });
+
+    const origin = await startCompanion(t);
+    const page = await openPage(t);
+    const type = model("iPhone 15", "iPhone-15");
+    const installed = fakeDevice(1, "Device Lab — iPhone 15", type.identifier);
+    const requests = await mockApi(page, input => {
+        if (input.action === "browserStatus") return { body: { installed: true } };
+        if (input.action === "simulators") return { body: {
+            configured: installed.udid, devices: [installed], deviceTypes: [type],
+        } };
+        if (input.action === "run" && input.mode === "ios") return { status: 400, body: {
+            error: "Apple Simulator is optional. Choose Set up iOS or Device emulation.",
+        } };
+        if (["installSimulator", "simulatorInstall", "cancelSimulatorInstall", "selectSimulator"].includes(input.action))
+            throw Error(`Unexpected Simulator API call: ${input.action}`);
+        if (["installBrowser", "browserInstall", "cancelBrowserInstall"].includes(input.action))
+            throw Error(`Unexpected Chromium API call: ${input.action}`);
+        return undefined;
+    });
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     await page.goto(origin);
@@ -55,16 +108,23 @@ test("standalone controls separate emulation from the optional Apple Simulator",
         "iPhone 13 mini", "iPhone SE", "iPhone 16 Pro", "Pixel 7",
     ]);
     await page.selectOption("#mode", "ios");
+    await page.waitForFunction(udid => document.querySelector("#simulator").value === udid, installed.udid);
     for (const selector of ["#device", "#cpu", "#network", "#rotate"])
         assert.ok(await page.locator(selector).isDisabled(), `${selector} should be emulation-only`);
-    assert.ok(await page.locator("#show").isVisible());
+    for (const selector of ["#simulator", "#simulator-model", "#setup-simulator", "#show"])
+        assert.ok(await page.locator(selector).isVisible(), `${selector} should be visible in standalone iOS mode`);
     assert.equal(await page.locator("#phone").getAttribute("data-device"), "ios");
     assert.equal(await page.locator("#frame").getAttribute("alt"), "Safari in Apple Simulator");
+    assert.equal(await page.locator(".hardware").evaluate(hardware => getComputedStyle(hardware).display), "none");
+    assert.equal(requests.filter(input => input.action === "installSimulator").length, 0, "mode switch must not install");
 
     await page.selectOption("#mode", "emulate");
     for (const selector of ["#device", "#cpu", "#network", "#rotate"])
         assert.ok(await page.locator(selector).isEnabled(), `${selector} should be re-enabled`);
     assert.ok(await page.locator("#show").isHidden());
+    assert.ok(await page.locator("#simulator").isHidden());
+    assert.ok(await page.locator("#simulator-model").isHidden());
+    assert.ok(await page.locator("#setup-simulator").isHidden());
 
     const url = `http://127.0.0.1:${fixture.address().port}/`;
     await page.fill("#url", url);
@@ -86,5 +146,454 @@ test("standalone controls separate emulation from the optional Apple Simulator",
     await page.keyboard.type("mini");
     await page.keyboard.press("Enter");
     await page.waitForFunction(expected => document.querySelector("#url").value === expected, `${url}search?q=mini`);
+    assert.deepEqual(errors, []);
+});
+
+test("standalone Chromium setup is explicit, pollable, and retries a pending URL", { timeout: 60000 }, async t => {
+    const origin = await startCompanion(t);
+    const page = await openPage(t);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    let installs = 0;
+    let polls = 0;
+    const requests = await mockApi(page, async input => {
+        if (input.action === "browserStatus") return { body: { installed: false } };
+        if (input.action === "simulators") return { body: { configured: null, devices: [], deviceTypes: [] } };
+        if (input.action === "installBrowser") {
+            installs++;
+            return { body: { id: "fake-browser-job", state: "running" } };
+        }
+        if (input.action === "browserInstall") {
+            polls++;
+            return { body: polls === 1
+                ? { id: input.id, state: "running" }
+                : { id: input.id, state: "ready", browser: { installed: true } } };
+        }
+        if (input.action === "run" && input.mode === "emulate") return { body: {
+            id: "fake-browser-run", width: 375, height: 812, mode: "emulate",
+        } };
+        if (input.action === "frame" && input.id === "fake-browser-run") return { body: {
+            image: png, safari: false, width: 375, height: 812, url: "http://example.test/", generation: 0,
+            lcp: 1, cls: 0, fcp: 1, ttfb: 1, load: 1, overflow: 0,
+        } };
+        throw Error(`Unexpected API call: ${input.action}`);
+    });
+    await page.goto(origin);
+    await page.locator("#setup-browser").waitFor({ state: "visible" });
+    assert.equal(installs, 0, "startup status must not download Chromium");
+    assert.equal(requests.filter(input => input.action === "browserStatus").length, 1);
+
+    await page.selectOption("#mode", "ios");
+    await page.waitForFunction(() => document.querySelector("#simulator-status").textContent.includes("No installed Simulator"));
+    for (const selector of ["#setup-browser", "#cancel-browser-install", "#browser-status"])
+        assert.ok(await page.locator(selector).isHidden(), `${selector} must not be an iOS requirement`);
+    assert.ok(await page.locator("#setup-simulator").isVisible());
+    await page.selectOption("#mode", "emulate");
+    await page.locator("#setup-browser").waitFor({ state: "visible" });
+    assert.equal(installs, 0, "mode switches must not download Chromium");
+
+    await page.fill("#url", "http://example.test/");
+    page.once("dialog", async dialog => dialog.dismiss());
+    await page.locator("#setup-browser").click();
+    assert.equal(installs, 0, "dismissing approval must not start an install");
+    assert.equal(requests.filter(input => input.action === "run").length, 0);
+
+    page.once("dialog", async dialog => {
+        assert.equal(dialog.type(), "confirm");
+        assert.match(dialog.message(), /large Chromium download/);
+        assert.match(dialog.message(), /network data/);
+        assert.match(dialog.message(), /disk space/);
+        await dialog.accept();
+    });
+    await page.locator("#setup-browser").click();
+    await page.waitForFunction(() => document.querySelector("#browser-status").textContent === "Downloading Chromium…");
+    assert.ok(await page.locator("#cancel-browser-install").isEnabled());
+    await page.waitForSelector("#frame:not([hidden])");
+    await page.waitForFunction(() => document.querySelector("output").textContent.includes("TTFB"));
+
+    assert.equal(installs, 1);
+    assert.equal(polls, 2);
+    assert.equal(requests.find(input => input.action === "installBrowser").download, true);
+    assert.equal(requests.filter(input => input.action === "run").length, 1, "ready setup must retry the pending URL");
+    assert.equal(requests.find(input => input.action === "run").url, "http://example.test/");
+    assert.ok(await page.locator("#setup-browser").isHidden());
+    assert.ok(await page.locator("#cancel-browser-install").isHidden());
+    assert.equal(await page.locator("#browser-status").textContent(), "Chromium is ready.");
+    assert.deepEqual(errors, []);
+});
+
+test("standalone Chromium setup cancellation ignores a late poll result", { timeout: 60000 }, async t => {
+    const origin = await startCompanion(t);
+    const page = await openPage(t);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    let installs = 0;
+    let releasePoll = () => {};
+    const pollGate = new Promise(resolve => { releasePoll = resolve; });
+    t.after(() => releasePoll());
+    let notifyPoll = () => {};
+    const pollStarted = new Promise(resolve => { notifyPoll = resolve; });
+    const requests = await mockApi(page, async input => {
+        if (input.action === "browserStatus") return { body: { installed: false } };
+        if (input.action === "installBrowser") {
+            installs++;
+            return { body: { id: "fake-cancel-browser-job", state: "running" } };
+        }
+        if (input.action === "browserInstall") {
+            notifyPoll();
+            await pollGate;
+            return { body: { id: input.id, state: "ready", browser: { installed: true } } };
+        }
+        if (input.action === "cancelBrowserInstall") return { body: {
+            id: input.id, state: "error", error: "Chromium installation cancelled.",
+        } };
+        throw Error(`Unexpected API call: ${input.action}`);
+    });
+    await page.goto(origin);
+    await page.locator("#setup-browser").waitFor({ state: "visible" });
+    page.once("dialog", async dialog => dialog.accept());
+    await page.locator("#setup-browser").click();
+    await pollStarted;
+    await page.waitForFunction(() => {
+        const cancel = document.querySelector("#cancel-browser-install");
+        return !cancel.hidden && !cancel.disabled;
+    });
+    await page.locator("#cancel-browser-install").click();
+    await page.waitForFunction(() => document.querySelector("#browser-status").textContent === "Chromium setup cancelled.");
+    assert.equal(requests.find(input => input.action === "cancelBrowserInstall").id, "fake-cancel-browser-job");
+
+    releasePoll();
+    await page.waitForTimeout(200);
+    assert.equal(installs, 1);
+    assert.equal(requests.filter(input => input.action === "run").length, 0);
+    assert.ok(await page.locator("#setup-browser").isVisible(), "a cancelled job must not mark Chromium installed");
+    assert.equal(await page.locator("#browser-status").textContent(), "Chromium setup cancelled.");
+    assert.deepEqual(errors, []);
+});
+
+test("standalone Chromium cancellation before the start response cancels the late job", { timeout: 60000 }, async t => {
+    const origin = await startCompanion(t);
+    const page = await openPage(t);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    let releaseStart = () => {};
+    const startGate = new Promise(resolve => { releaseStart = resolve; });
+    t.after(() => releaseStart());
+    let notifyStart = () => {};
+    const startStarted = new Promise(resolve => { notifyStart = resolve; });
+    const requests = await mockApi(page, async input => {
+        if (input.action === "browserStatus") return { body: { installed: false } };
+        if (input.action === "installBrowser") {
+            notifyStart();
+            await startGate;
+            return { body: { id: "late-browser-job", state: "running" } };
+        }
+        if (input.action === "cancelBrowserInstall") return { body: {
+            id: input.id, state: "error", error: "Chromium installation cancelled.",
+        } };
+        throw Error(`Unexpected API call: ${input.action}`);
+    });
+    await page.goto(origin);
+    await page.locator("#setup-browser").waitFor({ state: "visible" });
+    await page.fill("#url", "http://example.test/");
+    page.once("dialog", async dialog => dialog.accept());
+    await page.locator("#setup-browser").click();
+    await startStarted;
+    assert.ok(await page.locator("#cancel-browser-install").isVisible());
+    assert.ok(await page.locator("#cancel-browser-install").isEnabled(), "cancel must work before a job ID arrives");
+    await page.locator("#cancel-browser-install").click();
+    await page.waitForFunction(() => document.querySelector("#browser-status").textContent === "Chromium setup cancelled.");
+    assert.ok(await page.locator("#setup-browser").isEnabled());
+    assert.equal(requests.filter(input => input.action === "cancelBrowserInstall").length, 0);
+
+    const lateCancel = page.waitForResponse(response => response.url().endsWith("/api")
+        && response.request().postDataJSON()?.action === "cancelBrowserInstall");
+    releaseStart();
+    const cancelResponse = await lateCancel;
+    await cancelResponse.finished();
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 0)));
+    assert.equal(requests.find(input => input.action === "cancelBrowserInstall").id, "late-browser-job");
+    assert.equal(requests.find(input => input.action === "installBrowser").download, true);
+    assert.equal(requests.filter(input => input.action === "browserInstall").length, 0, "late start must not begin polling");
+    assert.equal(requests.filter(input => input.action === "run").length, 0, "cancellation must clear the pending retry");
+    assert.equal(await page.locator("#browser-status").textContent(), "Chromium setup cancelled.");
+    assert.deepEqual(errors, []);
+});
+
+test("a browser-missing run error reveals setup, preserves the error, and retries after approval", { timeout: 60000 }, async t => {
+    const origin = await startCompanion(t);
+    const page = await openPage(t);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const message = "Chromium headless shell is missing; set up Chromium before emulation.";
+    let runs = 0;
+    let installs = 0;
+    let polls = 0;
+    const requests = await mockApi(page, async input => {
+        if (input.action === "browserStatus") return { body: { installed: true } };
+        if (input.action === "run" && input.mode === "emulate") {
+            runs++;
+            if (runs === 1) return { status: 400, body: { error: message, code: "browser-missing" } };
+            return { body: { id: "fake-retry-browser-run", width: 375, height: 812, mode: "emulate" } };
+        }
+        if (input.action === "installBrowser") {
+            installs++;
+            return { body: { id: "fake-retry-browser-job", state: "running" } };
+        }
+        if (input.action === "browserInstall") {
+            polls++;
+            return { body: polls === 1
+                ? { id: input.id, state: "running" }
+                : { id: input.id, state: "ready", browser: { installed: true } } };
+        }
+        if (input.action === "frame" && input.id === "fake-retry-browser-run") return { body: {
+            image: png, safari: false, width: 375, height: 812, url: "http://example.test/", generation: 0,
+            lcp: 1, cls: 0, fcp: 1, ttfb: 1, load: 1, overflow: 0,
+        } };
+        throw Error(`Unexpected API call: ${input.action}`);
+    });
+    await page.goto(origin);
+    await page.waitForFunction(() => document.querySelector("#browser-status").textContent === "Chromium is ready.");
+    await page.fill("#url", "http://example.test/");
+    await page.locator("form button").first().click();
+    await page.locator("#setup-browser").waitFor({ state: "visible" });
+    assert.equal(await page.locator("output").textContent(), message);
+    assert.equal(await page.locator("#browser-status").textContent(), message);
+    assert.equal(runs, 1);
+    assert.equal(installs, 0, "a missing-browser error must not download without approval");
+
+    page.once("dialog", async dialog => dialog.accept());
+    await page.locator("#setup-browser").click();
+    await page.waitForSelector("#frame:not([hidden])");
+    await page.waitForFunction(() => document.querySelector("output").textContent.includes("TTFB"));
+    assert.equal(runs, 2, "the failed emulation run must be retried after Chromium is ready");
+    assert.equal(installs, 1);
+    assert.equal(polls, 2);
+    assert.equal(requests.filter(input => input.action === "run")[1].url, "http://example.test/");
+    assert.equal(await page.locator("#browser-status").textContent(), "Chromium is ready.");
+    assert.deepEqual(errors, []);
+});
+
+test("standalone Simulator setup is explicit, pollable, cancellable, and uses actual dimensions", { timeout: 60000 }, async t => {
+    const origin = await startCompanion(t);
+    const page = await openPage(t);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const existingType = model("iPhone 15", "iPhone-15");
+    const proMax = model("iPhone 16 Pro Max", "iPhone-16-Pro-Max");
+    const existing = fakeDevice(11, "Device Lab — iPhone 15", existingType.identifier);
+    const created = fakeDevice(12, "Device Lab — iPhone 16 Pro Max", proMax.identifier);
+    let installCount = 0;
+    let polls = 0;
+    let releaseJob = () => {};
+    const jobGate = new Promise(resolve => { releaseJob = resolve; });
+    t.after(() => releaseJob());
+    const requests = await mockApi(page, async input => {
+        if (input.action === "browserStatus") return { body: { installed: true } };
+        if (input.action === "simulators") return { body: {
+            configured: null, devices: [existing], deviceTypes: [existingType, proMax],
+        } };
+        if (input.action === "selectSimulator") return { body: input.udid === created.udid ? created : existing };
+        if (input.action === "installSimulator") {
+            installCount++;
+            return { body: { id: installCount === 1 ? "fake-install-job" : "fake-cancel-job", state: "running" } };
+        }
+        if (input.action === "simulatorInstall") {
+            if (input.id === "fake-cancel-job") return { body: { id: input.id, state: "running" } };
+            polls++;
+            if (polls === 1) return { body: { id: input.id, state: "running" } };
+            await jobGate;
+            return { body: { id: input.id, state: "ready", device: created } };
+        }
+        if (input.action === "cancelSimulatorInstall") return { body: {
+            id: input.id, state: "error", error: "Simulator installation cancelled.",
+        } };
+        if (input.action === "run" && input.mode === "ios") return { body: {
+            id: "fake-ios-run", width: 440, height: 956, mode: "ios",
+        } };
+        if (input.action === "frame" && input.id === "fake-ios-run") return { body: {
+            image: png, safari: true, width: 440, height: 956,
+            url: "http://example.test/", generation: 0,
+        } };
+        throw Error(`Unexpected API call: ${input.action}`);
+    });
+    await page.goto(origin);
+    await page.selectOption("#device", "pro");
+    await page.selectOption("#mode", "ios");
+    await page.waitForFunction(() => document.querySelector("#simulator").options.length === 2
+        && !document.querySelector("#simulator").disabled);
+    assert.equal(installCount, 0, "inventory and mode selection must not start an install");
+
+    await page.selectOption("#simulator", existing.udid);
+    await page.waitForFunction(name => document.querySelector("#simulator-status").textContent === `${name} selected.`, existing.name);
+    await page.fill("#url", "http://example.test/");
+    await page.selectOption("#simulator-model", proMax.identifier);
+    page.once("dialog", async dialog => dialog.dismiss());
+    await page.locator("#setup-simulator").click();
+    assert.equal(installCount, 0, "dismissing approval must not start an install");
+
+    page.once("dialog", async dialog => {
+        assert.equal(dialog.type(), "confirm");
+        assert.match(dialog.message(), /missing, Apple may download a large iOS runtime/);
+        await dialog.accept();
+    });
+    await page.locator("#setup-simulator").click();
+    await page.waitForFunction(() => document.querySelector("#simulator-status").textContent === "Setting up iOS…");
+    assert.ok(await page.locator("#cancel-simulator-install").isEnabled());
+    assert.match(await page.locator("#simulator-status").textContent(), /Setting up iOS/);
+    releaseJob();
+    await page.waitForFunction(name => document.querySelector("#simulator-status").textContent === `${name} selected.`, created.name);
+    await page.locator("form button").first().click();
+    await page.waitForSelector("#frame:not([hidden])");
+    await page.waitForFunction(() => document.querySelector("#phone").style.getPropertyValue("--width") === "440px"
+        && document.querySelector("#phone").style.getPropertyValue("--height") === "956px");
+    assert.ok(await page.locator("#phone").evaluate(phone => phone.classList.contains("bare")));
+    assert.equal(await page.locator(".hardware").evaluate(hardware => getComputedStyle(hardware).display), "none");
+
+    const installs = requests.filter(input => input.action === "installSimulator");
+    assert.equal(installs.length, 1);
+    assert.equal(installs[0].deviceType, proMax.identifier);
+    assert.equal(installs[0].download, true);
+    assert.equal(polls, 2);
+    assert.deepEqual(requests.filter(input => input.action === "selectSimulator").map(input => input.udid),
+        [existing.udid, created.udid]);
+    const run = requests.find(input => input.action === "run");
+    assert.equal(run.simulator, created.udid);
+    assert.equal(run.device, "pro", "iOS must not overwrite the emulation preset");
+    assert.equal(run.cpu, 1);
+    assert.equal(run.network, "native");
+
+    page.once("dialog", async dialog => dialog.accept());
+    await page.locator("#setup-simulator").click();
+    await page.waitForFunction(() => document.querySelector("#simulator-status").textContent === "Setting up iOS…");
+    assert.ok(await page.locator("#cancel-simulator-install").isEnabled());
+    await page.locator("#cancel-simulator-install").click();
+    await page.waitForFunction(() => document.querySelector("#simulator-status").textContent === "Simulator setup cancelled.");
+    assert.equal(requests.find(input => input.action === "cancelSimulatorInstall").id, "fake-cancel-job");
+    assert.equal(installCount, 2);
+    assert.ok(requests.filter(input => input.action === "installSimulator").every(input => input.download === true));
+    assert.deepEqual(errors, []);
+});
+
+test("standalone Simulator cancellation before the start response cancels the late job", { timeout: 60000 }, async t => {
+    const origin = await startCompanion(t);
+    const page = await openPage(t);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const type = model("iPhone 16 Pro", "iPhone-16-Pro");
+    let releaseStart = () => {};
+    const startGate = new Promise(resolve => { releaseStart = resolve; });
+    t.after(() => releaseStart());
+    let notifyStart = () => {};
+    const startStarted = new Promise(resolve => { notifyStart = resolve; });
+    const requests = await mockApi(page, async input => {
+        if (input.action === "browserStatus") return { body: { installed: true } };
+        if (input.action === "simulators") return { body: { configured: null, devices: [], deviceTypes: [type] } };
+        if (input.action === "installSimulator") {
+            notifyStart();
+            await startGate;
+            return { body: { id: "late-simulator-job", state: "running" } };
+        }
+        if (input.action === "cancelSimulatorInstall") return { body: {
+            id: input.id, state: "error", error: "Simulator installation cancelled.",
+        } };
+        throw Error(`Unexpected API call: ${input.action}`);
+    });
+    await page.goto(origin);
+    await page.selectOption("#mode", "ios");
+    await page.waitForFunction(() => {
+        const models = document.querySelector("#simulator-model");
+        return models.options.length === 2 && !models.disabled && !document.querySelector("#setup-simulator").disabled;
+    });
+    await page.selectOption("#simulator-model", type.identifier);
+    page.once("dialog", async dialog => dialog.accept());
+    await page.locator("#setup-simulator").click();
+    await startStarted;
+    assert.ok(await page.locator("#cancel-simulator-install").isVisible());
+    assert.ok(await page.locator("#cancel-simulator-install").isEnabled(), "cancel must work before a job ID arrives");
+    await page.locator("#cancel-simulator-install").click();
+    await page.waitForFunction(() => document.querySelector("#simulator-status").textContent === "Simulator setup cancelled.");
+    assert.ok(await page.locator("#setup-simulator").isEnabled());
+    assert.equal(requests.filter(input => input.action === "cancelSimulatorInstall").length, 0);
+
+    const lateCancel = page.waitForResponse(response => response.url().endsWith("/api")
+        && response.request().postDataJSON()?.action === "cancelSimulatorInstall");
+    releaseStart();
+    const cancelResponse = await lateCancel;
+    await cancelResponse.finished();
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 0)));
+    assert.equal(requests.find(input => input.action === "cancelSimulatorInstall").id, "late-simulator-job");
+    const install = requests.find(input => input.action === "installSimulator");
+    assert.equal(install.deviceType, type.identifier);
+    assert.equal(install.download, true);
+    assert.equal(requests.filter(input => input.action === "simulatorInstall").length, 0, "late start must not begin polling");
+    assert.equal(requests.filter(input => input.action === "selectSimulator").length, 0);
+    assert.equal(requests.filter(input => input.action === "run").length, 0);
+    assert.equal(await page.locator("#simulator-status").textContent(), "Simulator setup cancelled.");
+    assert.deepEqual(errors, []);
+});
+
+test("embedded Rune keeps native controls and accepts Simulator UDIDs and actual dimensions", { timeout: 60000 }, async t => {
+    const origin = await startCompanion(t);
+    const page = await openPage(t);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.addInitScript(() => {
+        window.deviceLabMessages = [];
+        Object.defineProperty(window, "opencode", { configurable: true, value: {
+            postMessage(message) { window.deviceLabMessages.push(message); },
+        } });
+    });
+    const type = model("iPhone 16 Pro", "iPhone-16-Pro");
+    const installed = fakeDevice(21, "Device Lab — iPhone 16 Pro", type.identifier);
+    let releaseFrame = () => {};
+    const frameGate = new Promise(resolve => { releaseFrame = resolve; });
+    t.after(() => releaseFrame());
+    const requests = await mockApi(page, async input => {
+        if (input.action === "simulators") return { body: { configured: null, devices: [], deviceTypes: [] } };
+        if (input.action === "selectSimulator") return { body: installed };
+        if (input.action === "installSimulator") return { body: { id: "embedded-job", state: "running" } };
+        if (input.action === "simulatorInstall") return { body: { id: input.id, state: "running" } };
+        if (input.action === "cancelSimulatorInstall") return { body: { id: input.id, state: "error" } };
+        if (input.action === "run" && input.mode === "ios") return { body: {
+            id: "embedded-ios-run", width: 393, height: 852, mode: "ios",
+        } };
+        if (input.action === "frame" && input.id === "embedded-ios-run") {
+            await frameGate;
+            return { body: {
+                image: png, safari: true, width: 852, height: 393,
+                url: "http://example.test/", generation: 0,
+            } };
+        }
+        throw Error(`Unexpected API call: ${input.action}`);
+    });
+    await page.goto(`${origin}/#rune`);
+    await page.waitForFunction(() => window.deviceLabMessages.some(message => message.ready));
+    assert.ok(await page.locator("form").isHidden());
+    for (const selector of ["#simulator", "#simulator-model", "#setup-simulator", "#cancel-simulator-install",
+        "#simulator-status", "#setup-browser", "#cancel-browser-install", "#browser-status"])
+        assert.ok(await page.locator(selector).evaluate(control => control.hidden), `${selector} must remain native-Rune-owned`);
+
+    await page.evaluate(config => window.dispatchEvent(new CustomEvent("opencode:message", {
+        detail: { config, run: true },
+    })), {
+        mode: "ios", device: "pro", simulator: installed.udid, cpu: 1, network: "native",
+        landscape: false, bare: false, url: "http://example.test/",
+    });
+    await page.waitForFunction(() => document.querySelector("#phone").style.getPropertyValue("--width") === "393px"
+        && document.querySelector("#phone").style.getPropertyValue("--height") === "852px");
+    const run = requests.find(input => input.action === "run");
+    assert.equal(run.simulator, installed.udid);
+    assert.equal(run.device, "pro");
+    assert.equal(requests.filter(input => input.action === "simulators").length, 0);
+    releaseFrame();
+    await page.waitForSelector("#frame:not([hidden])");
+    await page.waitForFunction(() => document.querySelector("#phone").style.getPropertyValue("--width") === "852px"
+        && document.querySelector("#phone").style.getPropertyValue("--height") === "393px");
+    assert.ok(await page.locator("#phone").evaluate(phone => phone.classList.contains("bare")));
+    assert.equal(requests.filter(input => ["installSimulator", "simulatorInstall", "cancelSimulatorInstall", "selectSimulator"]
+        .includes(input.action)).length, 0);
+    assert.equal(requests.filter(input => ["browserStatus", "installBrowser", "browserInstall", "cancelBrowserInstall"]
+        .includes(input.action)).length, 0, "embedded Rune must leave Chromium status and setup to native controls");
     assert.deepEqual(errors, []);
 });

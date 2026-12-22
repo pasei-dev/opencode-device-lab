@@ -10,6 +10,9 @@ body { margin: 0; height: 100dvh; display: flex; flex-direction: column }
 form, output { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 12px }
 input, button, select { font: inherit; height: 28px }
 input { flex: 1 1 150px; min-width: 90px; padding-inline: 8px }
+#simulator, #simulator-model { min-width: 0; max-width: 260px }
+#simulator-status, #browser-status { flex: 1 1 100%; line-height: 1.4 }
+#simulator-status[data-error="true"], #browser-status[data-error="true"] { color: #c43d4b }
 output { justify-content: center; font-variant-numeric: tabular-nums; white-space: pre-wrap }
 main { flex: 1; min-height: 0; display: grid; place-items: center; overflow: hidden; position: relative }
 #phone {

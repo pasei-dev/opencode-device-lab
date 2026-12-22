@@ -13,8 +13,6 @@ const exec = promisify(execFile);
 const here = fileURLToPath(new URL(".", import.meta.url));
 const idFile = process.env.DEVICE_LAB_SIMULATOR_ID_FILE || new URL(".simulator-id", import.meta.url);
 const maximum = 32 * 1024 * 1024;
-const name = "Device Lab — iPhone 13 mini";
-const type = "com.apple.CoreSimulator.SimDeviceType.iPhone-13-mini";
 let udid;
 let bootedByScript = false;
 let generation = 0;
@@ -48,8 +46,6 @@ async function prepareDevice() {
     const findDevice = devices => devices.find(item => item.udid === udid.toUpperCase());
     const device = findDevice(await listing());
     if (!device) throw Error("The configured Simulator is not installed or available.");
-    if (device.name !== name || device.deviceTypeIdentifier !== type)
-        throw Error(`The configured Simulator is not "${name}".`);
     if (device.state === "Booted") return;
     try {
         await simctl(["boot", udid], { timeout: 60000 });
@@ -202,7 +198,7 @@ async function main() {
         const url = `http://127.0.0.1:${page.address().port}/`;
 
         let started = Date.now();
-        safari = await openSafari(url);
+        safari = await openSafari(url, { udid });
         const firstElapsed = Date.now() - started;
         await assertCenter(await safari.frame(), [0, 0, 255], "first red");
         await safari.close();
@@ -223,7 +219,7 @@ async function main() {
         }
 
         started = Date.now();
-        safari = await openSafari(url);
+        safari = await openSafari(url, { udid });
         const secondElapsed = Date.now() - started;
         await assertCenter(await safari.frame(), [255, 0, 0], "second blue");
         assert.ok(secondElapsed >= 4000, `Second same-URL open took ${secondElapsed} ms; expected at least 4000 ms.`);
@@ -231,7 +227,7 @@ async function main() {
         safari = undefined;
 
         started = Date.now();
-        safari = await openSafari(new URL("/final", url).href);
+        safari = await openSafari(new URL("/final", url).href, { udid });
         const redirectElapsed = Date.now() - started;
         await assertCenter(await safari.frame(), [0, 255, 0], "redirected green");
         assert.equal(redirected, true, "Safari did not follow the trailing-slash redirect.");
