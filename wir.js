@@ -363,8 +363,10 @@ export async function waitForSafariLoad({ socketPath, url, navigate, timeout = 9
         const states = new Map();
         const evaluatePage = async page => {
             try {
-                await inspector.attach(page, deadline);
-                const state = await inspector.evaluate(deadline);
+                // An exploratory tab gets one bounded probe, not the whole navigation deadline.
+                const probeDeadline = Math.min(deadline, Date.now() + 4000);
+                await inspector.attach(page, probeDeadline);
+                const state = await inspector.evaluate(probeDeadline);
                 states.set(page.key, state);
                 return state;
             } catch (error) {

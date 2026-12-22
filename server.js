@@ -79,9 +79,11 @@ async function run(input) {
     let preview;
     if (mode === "ios") {
         const { openSafari } = await import("./ios.js");
+        if (stopping) throw Error("Device Lab is shutting down.");
         const safari = await openSafari(url);
         preview = { safari, context: safari, viewport: { width: 375, height: 812 } };
     } else {
+        if (stopping) throw Error("Device Lab is shutting down.");
         preview = await createPage(config);
     }
     if (stopping) {
@@ -251,9 +253,9 @@ async function stop() {
         server.close();
         server.closeAllConnections();
     }
-    await Promise.allSettled([...runs]);
     await Promise.allSettled([...previews.values()].map(item => item.context.close()));
     if (browser.isConnected()) await browser.close();
+    await Promise.allSettled([...runs]);
 }
 server.on("error", error => {
     const detail = error.code === "EADDRINUSE" && !managed

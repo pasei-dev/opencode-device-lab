@@ -170,6 +170,7 @@ async function fakeInspector(t, pages) {
                 const page = pageFor(argument);
                 const targetId = page.targetId ?? `target-${page.id}`;
                 events.push({ type: "setup", at: Date.now(), key: pageKey(page), targetId });
+                if (page.holdSetup) return;
                 sendData(argument, {
                     method: "Target.targetCreated",
                     params: { targetInfo: { targetId } },
@@ -342,6 +343,49 @@ test("continues past an unresponsive hidden matching tab to a visible tab", asyn
     const aProbe = inspector.events.find(event => event.type === "state" && event.key === pageKey(pageA));
     assert.ok(aProbe);
     assert.equal(aProbe.targetId, "target-A");
+    assert.ok(inspector.events.some(event =>
+        event.type === "state" && event.key === pageKey(pageB) && event.targetId === "target-B"));
+    const navigation = onlyNavigation(inspector);
+    assert.equal(navigation.key, pageKey(pageB));
+    assert.equal(navigation.targetId, "target-B");
+    assert.equal(navigation.url, targetUrl);
+    assert.equal(state.href, finalHref);
+    assert.equal(state.timeOrigin, freshOrigin);
+    assert.notEqual(state.timeOrigin, 102);
+    assert.ok(freshOrigin >= navigation.at);
+    assert.equal(state.ready, "complete");
+    assert.equal(state.visibility, "visible");
+});
+
+test("continues past a hidden matching tab that never completes target setup", async t => {
+    const pageA = fakePage(1, targetUrl, 101, {
+        visibility: "hidden",
+        holdSetup: true,
+        targetId: "target-A",
+    });
+    const finalHref = "https://example.com/from-setup-b/";
+    let freshOrigin;
+    const pageB = fakePage(2, targetUrl, 102, {
+        targetId: "target-B",
+        onNavigate(url) {
+            assert.equal(url, targetUrl);
+            pageB.url = finalHref;
+            pageB.ready = "complete";
+            pageB.visibility = "visible";
+            freshOrigin = Date.now();
+            pageB.timeOrigin = freshOrigin;
+        },
+    });
+    const inspector = await fakeInspector(t, [pageA, pageB]);
+    let externalNavigations = 0;
+    const state = await load(inspector, () => { externalNavigations += 1; }, { timeout: 4500 });
+    assert.equal(externalNavigations, 0);
+    const aSetup = inspector.events.find(event => event.type === "setup" && event.key === pageKey(pageA));
+    assert.ok(aSetup);
+    assert.equal(aSetup.targetId, "target-A");
+    assert.equal(inspector.events.some(event =>
+        event.type === "data" && event.key === pageKey(pageA) && event.method === "Target.targetCreated"), false);
+    assert.equal(inspector.events.some(event => event.type === "state" && event.key === pageKey(pageA)), false);
     assert.ok(inspector.events.some(event =>
         event.type === "state" && event.key === pageKey(pageB) && event.targetId === "target-B"));
     const navigation = onlyNavigation(inspector);

@@ -12,7 +12,7 @@
     "verify:ios:driver": "node verify-ios-driver.js",
     "drive": "node drive.js",
     "start": "PLAYWRIGHT_BROWSERS_PATH=0 node server.js",
-    "test": "PLAYWRIGHT_BROWSERS_PATH=0 node --test test.js benchmark.test.js ui.test.js drive.test.js setup-ios.test.js wir.test.js"
+    "test": "PLAYWRIGHT_BROWSERS_PATH=0 node --test test.js benchmark.test.js ui.test.js drive.test.js setup-ios.test.js wir.test.js server.test.js"
   },
   "dependencies": {
     "bplist-lossless": "0.2.0",
