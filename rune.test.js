@@ -60,6 +60,8 @@ function createHarness(options = {}) {
     let panel;
     let command;
     let messageHandler;
+    let embedChangeHandler;
+    let embedStatus = { status: "ready" };
     const mcpTools = new Map();
     const delays = [];
     let signalVersion = 0;
@@ -108,9 +110,9 @@ function createHarness(options = {}) {
                 messages.push({ id, message });
                 return true;
             },
-            State: () => ({ status: "ready" }),
+            State: () => embedStatus,
             Message: { Connect(callback) { messageHandler = callback; } },
-            Changed: { Connect() {} },
+            Changed: { Connect(callback) { embedChangeHandler = callback; } },
         },
         Layout: { OpenPanel: (id, props) => { opened.push({ id, props }); } },
         Process: {
@@ -267,6 +269,11 @@ function createHarness(options = {}) {
         flush,
         render,
         emitEmbed,
+        emitEmbedStatus(status, id = "embed-1") {
+            assert.ok(embedChangeHandler, "Embed status handler is registered");
+            embedStatus = { status };
+            embedChangeHandler(id);
+        },
         mcpTools,
         delays,
         callTool(name, args, context = {}) {
@@ -290,6 +297,21 @@ function createHarness(options = {}) {
         method: name => calls.filter(call => call.method === name),
         signalReads: () => signalReads,
     };
+}
+
+async function openAgentPanel(h, config = { url }) {
+    const opening = h.callTool("device_lab_open", config);
+    await h.flush();
+    h.emitEmbed({ ready: true });
+    await h.flush();
+    const message = h.messages.find(item => item.message.requestId);
+    assert.ok(message, "open request reached the embed");
+    h.emitEmbed({ busy: false, generation: 0, url: config.url, back: false, forward: false });
+    h.emitEmbed({ requestId: message.message.requestId, result: {
+        id: "run-1", width: 375, height: 812, mode: config.mode || "emulate",
+    } });
+    await opening;
+    return message;
 }
 
 test("package focus uses local RPC, unwraps the origin, and shows Chromium setup", async () => {
@@ -332,6 +354,8 @@ test("agent MCP tools open and drive the same visible panel with correlated resu
     assert.equal(openMessage.message.run, true);
     assert.equal(openMessage.message.config.url, url);
     assert.equal(h.method("companionStart")[0].input.sessionId, sessionId, "the routed target owns the companion");
+    h.emitEmbed({ ready: true });
+    assert.equal(h.messages.at(-1).message.requestId, undefined, "a duplicate handshake cannot reuse the open ID");
     h.emitEmbed({ requestId: "late-request", error: "Stale failure" });
     await h.flush();
     assert.equal(openState, "pending", "late results are ignored");
@@ -367,6 +391,71 @@ test("agent MCP tools open and drive the same visible panel with correlated resu
     const failureMessage = h.messages.find(item => item.message.action === "reload");
     h.emitEmbed({ requestId: failureMessage.message.requestId, error: "Action failed" });
     await rejection;
+});
+
+test("manual config sends cannot inherit an agent action request ID", async () => {
+    const h = createHarness();
+    await openAgentPanel(h);
+    const action = h.callTool("device_lab_action", { action: "tap", x: 30, y: 40 });
+    const actionMessage = h.messages.find(item => item.message.action === "tap");
+
+    const count = h.messages.length;
+    h.command.run("https://manual.test/");
+    assert.equal(h.messages.length, count, "the slash command cannot replace a pending agent run");
+    selection(h.render(), "device-lab-device").onChange({ value: "se" });
+    const manual = h.messages.at(-1);
+    assert.equal(manual.message.config.device, "se");
+    assert.equal(manual.message.requestId, undefined);
+
+    const rejection = assert.rejects(action, /preview changed/);
+    h.emitEmbed({ requestId: actionMessage.message.requestId, error: "The preview changed during the action." });
+    await rejection;
+});
+
+test("agent open reconnects an errored panel without rejecting its own request", async () => {
+    const h = createHarness();
+    const first = h.callTool("device_lab_open", { url });
+    await h.flush();
+    const firstRejection = assert.rejects(first, /Companion offline/);
+    h.emitEmbedStatus("error");
+    await firstRejection;
+
+    const retry = h.callTool("device_lab_open", { url });
+    let retryState = "pending";
+    retry.then(() => { retryState = "fulfilled"; }, () => { retryState = "rejected"; });
+    await h.flush();
+    assert.equal(h.method("companionStart").length, 2);
+    assert.equal(h.embeds.length, 2);
+    h.emitEmbed({ ready: true }, "embed-2");
+    await h.flush();
+    const message = h.messages.find(item => item.id === "embed-2" && item.message.requestId);
+    assert.ok(message, "the replacement embed received the new request");
+    h.emitEmbed({ requestId: "stale-request", error: "Stale failure" }, "embed-2");
+    await h.flush();
+    assert.equal(retryState, "pending");
+    h.emitEmbed({ busy: false, generation: 0, url, back: false, forward: false }, "embed-2");
+    h.emitEmbed({ requestId: message.message.requestId,
+        result: { id: "run-2", width: 375, height: 812, mode: "emulate" } }, "embed-2");
+    assert.deepEqual(plain(await retry), {
+        sessionId, id: "run-2", width: 375, height: 812, mode: "emulate",
+    });
+});
+
+test("a benchmark timeout releases the panel for another action", async () => {
+    const h = createHarness();
+    await openAgentPanel(h);
+    const benchmark = h.callTool("device_lab_action", { action: "benchmark" });
+    assert.ok(h.messages.find(item => item.message.action === "benchmark"));
+    await assert.rejects(h.callTool("device_lab_action", { action: "frame" }), /not ready/);
+
+    const rejection = assert.rejects(benchmark, /still working/);
+    h.expireDelay(h.delays.length - 1);
+    await rejection;
+    const retry = h.callTool("device_lab_action", { action: "frame" });
+    const frame = h.messages.find(item => item.message.action === "frame");
+    assert.ok(frame, "the timed-out benchmark did not leave the panel locked");
+    h.emitEmbed({ requestId: frame.message.requestId, result: { overflow: 0 } });
+    assert.deepEqual(plain(await retry), { sessionId, action: "frame", result: { overflow: 0 } });
 });
 
 test("agent actions fail promptly when no visible panel is ready", async () => {
@@ -414,6 +503,35 @@ test("agent iOS opening uses only the configured Simulator and never starts setu
     const rejection = assert.rejects(opening, /Stop test/);
     h.emitEmbed({ requestId: message.message.requestId, error: "Stop test" });
     await rejection;
+});
+
+test("a rejected explicit UDID does not poison the configured iOS fallback", async () => {
+    const configured = { udid: "22222222-2222-2222-2222-222222222222", name: "Configured" };
+    const rejected = "33333333-3333-3333-3333-333333333333";
+    const h = createHarness({ responses: { simulators: () => ({
+        devices: [configured], deviceTypes: [], configured: configured.udid,
+    }) } });
+    const first = h.callTool("device_lab_open", { url, mode: "ios", simulator: rejected });
+    await h.flush();
+    h.emitEmbed({ ready: true });
+    await h.flush();
+    const firstMessage = h.messages.find(item => item.message.requestId);
+    assert.equal(firstMessage.message.config.simulator, rejected);
+    const firstRejection = assert.rejects(first, /Uninstalled Simulator/);
+    h.emitEmbed({ error: "Uninstalled Simulator", busy: false });
+    h.emitEmbed({ requestId: firstMessage.message.requestId, error: "Uninstalled Simulator" });
+    await firstRejection;
+
+    const retry = h.callTool("device_lab_open", { url, mode: "ios", simulator: "" });
+    await h.flush();
+    const retryMessage = h.messages.filter(item => item.message.requestId).at(-1);
+    assert.equal(retryMessage.message.config.simulator, configured.udid);
+    h.emitEmbed({ busy: false, generation: 0, url, back: false, forward: false });
+    h.emitEmbed({ requestId: retryMessage.message.requestId,
+        result: { id: "run-2", width: 390, height: 844, mode: "ios" } });
+    assert.deepEqual(plain(await retry), {
+        sessionId, id: "run-2", width: 390, height: 844, mode: "ios",
+    });
 });
 
 test("reopening during companion startup leaves the replacement companion running", async () => {
