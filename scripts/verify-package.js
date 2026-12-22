@@ -19,11 +19,12 @@ import {
 } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const projectRoot = resolve(fileURLToPath(new URL("../", import.meta.url)));
-const scratchRoot = "/private/var/folders/7r/btyqkjnx2fx_w7wlgnkp30rr0000gp/T/opencode";
+const scratchRoot = join(tmpdir(), "device-lab-package");
 const usage = 'Usage: node scripts/verify-package.js "$(command -v opencode)"';
 const methods = [
     "browserStatus",
