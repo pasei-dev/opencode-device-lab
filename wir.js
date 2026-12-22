@@ -15,6 +15,19 @@ function encoded(message) {
     return Buffer.concat([header, Buffer.from(payload)]);
 }
 
+function timeOrigin(state) {
+    const value = state?.timeOrigin;
+    return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function webAddress(value) {
+    try {
+        return ["http:", "https:"].includes(new URL(text(value)).protocol);
+    } catch {
+        return false;
+    }
+}
+
 function matchesUrl(value, target) {
     try {
         const page = new URL(text(value));
@@ -162,12 +175,13 @@ class Inspector {
             return;
         }
         if (method === "Target.didCommitProvisionalTarget") {
+            const previous = text(params.oldTargetId);
             const target = text(params.newTargetId);
-            if (target) this.targetId = target;
+            if (target && previous === this.targetId) this.targetId = target;
             return;
         }
         if (method === "Target.dispatchMessageFromTarget") {
-            this.handleData(params.message);
+            if (text(params.targetId) === this.targetId) this.handleData(params.message);
             return;
         }
         if (method) return;
@@ -267,6 +281,14 @@ class Inspector {
         return result.result?.value;
     }
 
+    async navigate(url, deadline) {
+        const result = await this.call("Runtime.evaluate", {
+            expression: `location.href = ${JSON.stringify(url)}`,
+            returnByValue: true,
+        }, Math.max(1, Math.min(4000, deadline - Date.now())));
+        if (result.exceptionDetails) throw Error("Safari navigation failed.");
+    }
+
     async close() {
         if (this.closePromise) return this.closePromise;
         this.closePromise = (async () => {
@@ -298,13 +320,24 @@ class Inspector {
     }
 }
 
-export async function waitForSafariLoad({ socketPath, url, navigate, timeout = 90000 }) {
+export async function waitForSafariLoad({ socketPath, url, navigate, timeout = 90000, signal }) {
     const target = new URL(url);
     const deadline = Date.now() + timeout;
+    const reason = () => signal?.reason instanceof Error ? signal.reason : Error("Safari inspection cancelled.");
+    if (signal?.aborted) throw reason();
     const socket = createConnection({ path: socketPath });
     let inspector;
+    let rejectCancellation;
+    const cancelled = new Promise((_, reject) => { rejectCancellation = reject; });
+    const cancel = () => {
+        const error = reason();
+        inspector?.fail(error);
+        socket.destroy();
+        rejectCancellation(error);
+    };
+    signal?.addEventListener("abort", cancel, { once: true });
     try {
-        await once(socket, "connect");
+        await Promise.race([once(socket, "connect"), cancelled]);
         inspector = new Inspector(socket);
         await inspector.waitFor(() => inspector.sawApplications, deadline, "Safari inspector application listing");
         inspector.requestListings(true);
@@ -314,42 +347,92 @@ export async function waitForSafariLoad({ socketPath, url, navigate, timeout = 9
             return !apps.length || apps.some(app => inspector.listings.has(text(app.WIRApplicationIdentifierKey)));
         }, Math.min(deadline, Date.now() + 15000), "Safari inspector page listing");
 
-        const existing = inspector.pages().filter(page => isWebPage(page));
-        const current = existing.find(page => matchesUrl(page.url, target)) ?? existing[0];
-        let previousOrigin;
-        let sameUrl = false;
-        if (current) {
-            await inspector.attach(current, deadline);
-            const before = await inspector.evaluate(deadline);
-            sameUrl = matchesUrl(before?.href ?? current.url, target);
-            if (sameUrl) {
-                if (before?.timeOrigin === undefined) throw Error("Safari did not expose the current document origin.");
-                previousOrigin = before.timeOrigin;
-            }
+        let pages = inspector.pages();
+        if (!pages.length) {
+            await Promise.race([
+                Promise.resolve().then(() => navigate(signal)),
+                cancelled,
+            ]);
+            await inspector.waitFor(() => {
+                inspector.requestListings();
+                return inspector.pages().length > 0;
+            }, deadline, "Safari inspector page creation");
+            pages = inspector.pages();
         }
 
-        await navigate();
-        let lastError;
-        while (Date.now() < deadline) {
-            inspector.requestListings();
-            const candidates = inspector.pages().filter(page => matchesUrl(page.url, target));
-            candidates.sort((a, b) => Number(b.key === inspector.attached?.key) - Number(a.key === inspector.attached?.key));
-            for (const page of candidates) {
-                try {
-                    await inspector.attach(page, deadline);
-                    const state = await inspector.evaluate(deadline);
-                    if (!state || state.ready !== "complete" || state.visibility !== "visible" || !matchesUrl(state.href, target)) continue;
-                    if (sameUrl && (previousOrigin === undefined || state.timeOrigin === previousOrigin)) continue;
-                    return state;
-                } catch (error) {
-                    lastError = error;
-                    if (inspector.error || inspector.closed) throw error;
+        const states = new Map();
+        const evaluatePage = async page => {
+            try {
+                await inspector.attach(page, deadline);
+                const state = await inspector.evaluate(deadline);
+                states.set(page.key, state);
+                return state;
+            } catch (error) {
+                if (inspector.error || inspector.closed || Date.now() >= deadline) throw error;
+                states.set(page.key, null);
+                return null;
+            }
+        };
+        for (const page of pages.filter(page => matchesUrl(page.url, target))) await evaluatePage(page);
+
+        let selected = [...states].find(([key, state]) => {
+            const page = pages.find(candidate => candidate.key === key);
+            return page && matchesUrl(state?.href, target) && state?.visibility === "visible";
+        })?.[0];
+        selected ??= [...states].find(([, state]) => state?.visibility === "visible")?.[0];
+        if (!selected) {
+            for (const page of pages) {
+                if (states.has(page.key)) continue;
+                const state = await evaluatePage(page);
+                if (state?.visibility === "visible") {
+                    selected = page.key;
+                    break;
                 }
+            }
+        }
+        selected ??= [...states].find(([key, state]) => {
+            const page = pages.find(candidate => candidate.key === key);
+            return page && matchesUrl(state?.href, target);
+        })?.[0] ?? pages[0].key;
+        const selectedPage = pages.find(page => page.key === selected);
+        await inspector.attach(selectedPage, deadline);
+        const before = await inspector.evaluate(deadline);
+        if (before?.visibility !== "visible") throw Error("Safari did not expose a visible tab.");
+        const baselines = new Map();
+        for (const [key, state] of states) {
+            if (matchesUrl(state?.href, target)) baselines.set(key, timeOrigin(state));
+        }
+        baselines.set(selected, timeOrigin(before));
+
+        const navigationStarted = Date.now();
+        let lastError;
+        try {
+            await inspector.navigate(target.href, deadline);
+        } catch (error) {
+            lastError = error;
+            if (inspector.error || inspector.closed) throw error;
+        }
+        while (Date.now() < deadline) {
+            if (inspector.error) throw inspector.error;
+            if (inspector.closed) throw Error("Safari inspector connection closed.");
+            inspector.requestListings();
+            const page = inspector.pages().find(candidate => candidate.key === selected) ?? selectedPage;
+            try {
+                await inspector.attach(page, deadline);
+                const state = await inspector.evaluate(deadline);
+                const origin = timeOrigin(state);
+                if (state?.ready === "complete" && state.visibility === "visible" && webAddress(state.href)
+                    && origin !== null && origin >= navigationStarted && origin !== baselines.get(selected))
+                    return state;
+            } catch (error) {
+                lastError = error;
+                if (inspector.error || inspector.closed) throw error;
             }
             await pause(Math.min(100, Math.max(1, deadline - Date.now())));
         }
         throw Error(`Safari did not finish loading within ${Math.round(timeout / 1000)} seconds${lastError ? `: ${lastError.message}` : "."}`);
     } finally {
+        signal?.removeEventListener("abort", cancel);
         if (inspector) await inspector.close();
         else socket.destroy();
     }

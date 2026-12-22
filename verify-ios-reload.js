@@ -6,9 +6,11 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { openSafari } from "./ios.js";
+import { fileURLToPath } from "node:url";
+import { leaseSimulator, openSafari } from "./ios.js";
 
 const exec = promisify(execFile);
+const here = fileURLToPath(new URL(".", import.meta.url));
 const idFile = process.env.DEVICE_LAB_SIMULATOR_ID_FILE || new URL(".simulator-id", import.meta.url);
 const maximum = 32 * 1024 * 1024;
 const name = "Device Lab — iPhone 13 mini";
@@ -55,6 +57,7 @@ async function prepareDevice() {
     } catch (error) {
         const current = findDevice(await listing());
         if (current?.state !== "Booted") throw error;
+        bootedByScript = true;
     }
     await simctl(["bootstatus", udid, "-b"], { timeout: 180000 });
 }
@@ -86,16 +89,82 @@ async function closePage(page) {
     await closed;
 }
 
+async function assertExclusive(url) {
+    const module = new URL("ios.js", import.meta.url).href;
+    const source = `import { openSafari } from ${JSON.stringify(module)}; await openSafari(${JSON.stringify(url)});`;
+    let failure;
+    try {
+        await exec(process.execPath, ["--input-type=module", "--eval", source], { cwd: here, timeout: 10000 });
+    } catch (error) {
+        failure = error;
+    }
+    assert.ok(failure, "Another process acquired the Simulator during the reload verifier's lease.");
+    assert.match(String(failure.stderr), /Simulator is already in use \(port 41740\)/);
+}
+
 async function main() {
+    let release;
     let safari;
     let failure;
     let success;
+    let redirected = false;
+    let markOtherRequested;
+    const otherRequested = new Promise(resolve => { markOtherRequested = resolve; });
     const page = createServer((request, response) => {
         response.setHeader("Cache-Control", "no-store");
         const path = new URL(request.url, "http://127.0.0.1").pathname;
         if (path === "/favicon.ico") {
             response.writeHead(204);
             response.end();
+            return;
+        }
+        if (path === "/other") {
+            response.setHeader("Content-Type", "text/html; charset=utf-8");
+            response.end(`
+                <meta name="viewport" content="width=device-width">
+                <style>html,body{margin:0;min-height:100%;background:white}</style>
+                <script src="/other.js"></script>
+            `);
+            return;
+        }
+        if (path === "/other.js") {
+            markOtherRequested();
+            response.setHeader("Content-Type", "text/javascript; charset=utf-8");
+            const timer = setTimeout(() => response.end(`
+                window.addEventListener("load", () => {
+                    document.documentElement.style.background = "#00ff00";
+                    document.body.style.background = "#00ff00";
+                });
+            `), 5000);
+            timer.unref();
+            response.on("close", () => clearTimeout(timer));
+            return;
+        }
+        if (path === "/final") {
+            response.writeHead(302, { Location: "/final/" });
+            response.end();
+            return;
+        }
+        if (path === "/final.js") {
+            response.setHeader("Content-Type", "text/javascript; charset=utf-8");
+            const timer = setTimeout(() => response.end(`
+                window.addEventListener("load", () => {
+                    document.documentElement.style.background = "#00ff00";
+                    document.body.style.background = "#00ff00";
+                });
+            `), 1000);
+            timer.unref();
+            response.on("close", () => clearTimeout(timer));
+            return;
+        }
+        if (path === "/final/") {
+            redirected = true;
+            response.setHeader("Content-Type", "text/html; charset=utf-8");
+            response.end(`
+                <meta name="viewport" content="width=device-width">
+                <style>html,body{margin:0;min-height:100%;background:white}</style>
+                <script src="/final.js"></script>
+            `);
             return;
         }
         if (path === "/slow.js") {
@@ -126,6 +195,7 @@ async function main() {
         response.end();
     });
     try {
+        release = await leaseSimulator();
         await prepareDevice();
         page.listen(0, "127.0.0.1");
         await once(page, "listening");
@@ -137,14 +207,36 @@ async function main() {
         await assertCenter(await safari.frame(), [0, 0, 255], "first red");
         await safari.close();
         safari = undefined;
+        await assertExclusive(url);
+
+        await simctl(["openurl", udid, new URL("/other", url).href], { timeout: 30000 });
+        let timer;
+        try {
+            await Promise.race([
+                otherRequested,
+                new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(Error("Safari did not request the unrelated tab fixture.")), 30000);
+                }),
+            ]);
+        } finally {
+            clearTimeout(timer);
+        }
 
         started = Date.now();
         safari = await openSafari(url);
         const secondElapsed = Date.now() - started;
         await assertCenter(await safari.frame(), [255, 0, 0], "second blue");
         assert.ok(secondElapsed >= 4000, `Second same-URL open took ${secondElapsed} ms; expected at least 4000 ms.`);
+        await safari.close();
+        safari = undefined;
+
+        started = Date.now();
+        safari = await openSafari(new URL("/final", url).href);
+        const redirectElapsed = Date.now() - started;
+        await assertCenter(await safari.frame(), [0, 255, 0], "redirected green");
+        assert.equal(redirected, true, "Safari did not follow the trailing-slash redirect.");
         assert.equal(generation, 2, `Expected exactly two HTML document generations, got ${generation}.`);
-        success = `Same-URL Safari reload passed: first ${firstElapsed} ms, second ${secondElapsed} ms, generation ${generation}.`;
+        success = `Same-URL Safari reload with a loading unrelated tab and redirect passed: first ${firstElapsed} ms, second ${secondElapsed} ms, redirect ${redirectElapsed} ms, generation ${generation}.`;
     } catch (error) {
         failure = error;
     } finally {
@@ -167,6 +259,11 @@ async function main() {
             } catch (error) {
                 failure ??= error;
             }
+        }
+        try {
+            await release?.();
+        } catch (error) {
+            failure ??= error;
         }
     }
     if (failure) throw failure;

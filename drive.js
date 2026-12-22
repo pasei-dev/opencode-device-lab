@@ -233,8 +233,8 @@ async function stop(child) {
     if (child.exitCode !== null || child.signalCode !== null) return;
     const exited = once(child, "exit");
     child.stdin.end();
-    // Apple allows simctl shutdown up to 60 seconds; do not strand a booted device.
-    const watchdog = setTimeout(() => child.kill("SIGKILL"), 70000);
+    // Cancellation is followed by device inspection and a Simulator shutdown of up to 60 seconds.
+    const watchdog = setTimeout(() => child.kill("SIGKILL"), 120000);
     try {
         await exited;
     } finally {

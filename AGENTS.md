@@ -14,6 +14,7 @@ Run from `device-lab/`.
 | Standalone browser UI | `npm start` |
 | Rune smoke | `sh ../scripts/rune-plugin-smoke.sh /Applications/OpenCode.app/Contents/MacOS/OpenCode rune` |
 | Same-URL Safari | `npm run verify:ios:reload` |
+| Interrupted Safari | `npm run verify:ios:shutdown` |
 | Verifier parser tests | `python3 scripts/verify-headless-recovery.test.py` |
 
 Rune and the driver manage the companion themselves. Use `npm start` only for the standalone browser UI.
@@ -45,6 +46,7 @@ Plugin distribution and emulation need no admin changes; local host repairs are 
 npm run setup:ios
 npm run verify:ios
 npm run verify:ios:reload
+npm run verify:ios:shutdown
 npm run verify:ios:driver -- --capture "$TMPDIR/device-lab-ios.png"
 ```
 
@@ -52,17 +54,17 @@ npm run verify:ios:driver -- --capture "$TMPDIR/device-lab-ios.png"
 
 ## Done when
 
-`npm test` and `python3 scripts/verify-headless-recovery.test.py` pass, and the Rune smoke reports `Dev, On` with no Home warnings. For UI changes, also run the headless recovery check below; it exercises both mode controls at three widths. For iOS changes, run all three live Safari checks below when the optional runtime is configured.
+`npm test` and `python3 scripts/verify-headless-recovery.test.py` pass, and the Rune smoke reports `Dev, On` with no Home warnings. For UI changes, also run the headless recovery check below; it exercises both mode controls at three widths. For iOS changes, run all four live Safari checks below when the optional runtime is configured.
 
 ## Feedback loop
 
 - Native recovery, headless: after `npm install && npm run setup`, run `python3 scripts/verify-headless-recovery.py --opencode "$(command -v opencode)"` from `device-lab/`. A complete trusted OpenCode engine and CEF cache must already exist locally (or pass `--engine-root`); the script copies them, removes the scratch copy after an otherwise clean cleanup, and refuses external proxy traffic rather than downloading. It uses the pristine plugin and companion, never focuses the visible app, and prints its preserved artifact directory. Exit 0 requires the exact error, switch-back metrics, three widths, offline/source integrity and cleanup; exit 1 is failure or interruption and exit 2 is usage. The Simulator ID file is an isolated nonexistent scratch path, so production configuration is never read or booted.
-- Real Safari, with the optional runtime configured: `npm run verify:ios` blocks the fixture's load event for 20 seconds, then checks the Safari request, PNG geometry and a red center pixel. `npm run verify:ios:reload` opens the same URL twice on an already-booted device and requires the second document's new load and blue pixel. `npm run verify:ios:driver -- --capture "$TMPDIR/device-lab-ios.png"` checks the agent JSON boundary and preserves a PNG for visual inspection. All use only the dedicated device without `show` or window focus; confirm `xcrun simctl list devices booted` is empty and no `device-lab-ios-*` or `device-lab-verify-ios-*` temporary directories remain.
+- Real Safari, with the optional runtime configured: `npm run verify:ios` blocks the fixture's load event for 20 seconds, then checks the Safari request, PNG geometry and a red center pixel. `npm run verify:ios:reload` holds the exclusive lease across two same-URL loads with a loading unrelated tab and a trailing-slash redirect, probes a competing process, and requires a fresh origin on the navigated tab and the expected colors. `npm run verify:ios:shutdown` interrupts a stalled driver and requires exit 130 within 20 seconds, restored device state and a released lease. `npm run verify:ios:driver -- --capture "$TMPDIR/device-lab-ios.png"` checks the agent JSON boundary and preserves a PNG for visual inspection. All use only the dedicated device without `show` or window focus; confirm `xcrun simctl list devices booted` is empty and no `device-lab-ios-*` or `device-lab-verify-ios-*` temporary directories remain.
 - The host can report two session-header overflows and an intentional 4 pt `side-region-clip` elevation bleed with an open side panel. The script records these separately; Device Lab-pathed warnings and toolbar overflow are failures.
 
 ## Layout
 
-`rune/init.js` owns native controls and panel lifecycle. `client.js` owns the embedded canvas and input. `server.js` owns the local API and companion cleanup. `drive.js` is the agent boundary. `ios.js` owns the dedicated Simulator lease and cleanup. `wir.js` owns temporary Safari load inspection.
+`rune/init.js` owns native controls and panel lifecycle. `client.js` owns the embedded canvas and input. `server.js` owns the local API and companion cleanup. `drive.js` is the agent boundary. `ios.js` owns the dedicated Simulator lease and cleanup. `wir.js` owns temporary Safari tab navigation and load inspection.
 
 ## Boundaries
 

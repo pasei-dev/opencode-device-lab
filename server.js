@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { createServer } from "node:http";
 import { chromium, devices } from "playwright";
 import { observe } from "./observe.js";
+import { cancelSafari } from "./ios.js";
 
 const managed = process.argv.includes("--managed");
 const port = managed ? 0 : 41739;
@@ -26,6 +27,7 @@ const profiles = new Map([
 
 const previews = new Map();
 const starting = new Set();
+const runs = new Set();
 async function createPage({ device, landscape, cpu, network, url }) {
     const profile = profiles.get(device);
     if (!profile || ![1, 4, 6].includes(cpu) || !["native", "4g"].includes(network))
@@ -95,6 +97,7 @@ async function run(input) {
 }
 
 async function handle(input) {
+    if (stopping) throw Error("Device Lab is shutting down.");
     if (input.action === "run") {
         const { panel } = input;
         if (typeof panel !== "string" || !/^[a-f0-9-]{36}$/.test(panel)) throw Error("Invalid panel.");
@@ -102,10 +105,13 @@ async function handle(input) {
         if (!previews.has(panel) && previews.size + starting.size >= 8)
             throw Error("Too many previews. Close unused panels and retry in two minutes.");
         starting.add(panel);
+        const operation = run(input);
+        runs.add(operation);
         try {
-            return await run(input);
+            return await operation;
         } finally {
             starting.delete(panel);
+            runs.delete(operation);
         }
     }
     const active = [...previews.values()].find(item => item.id === input.id);
@@ -239,11 +245,13 @@ let stopping = false;
 async function stop() {
     if (stopping) return;
     stopping = true;
+    cancelSafari();
     process.stdin.destroy();
     if (server.listening) {
         server.close();
         server.closeAllConnections();
     }
+    await Promise.allSettled([...runs]);
     await Promise.allSettled([...previews.values()].map(item => item.context.close()));
     if (browser.isConnected()) await browser.close();
 }

@@ -79,10 +79,13 @@ npm run download:ios
 npm run setup:ios
 npm run verify:ios
 npm run verify:ios:reload
+npm run verify:ios:shutdown
 npm run verify:ios:driver -- --capture "$TMPDIR/device-lab-ios.png"
 ```
 
 `setup:ios` creates only `Device Lab — iPhone 13 mini` and records its UDID in `.simulator-id`. Select **Apple Simulator** in the panel; use **Open Simulator** for Safari input. Metrics, benchmarks, and throttling remain emulation-only.
+
+Device Lab waits for the visible Safari tab to finish loading with a fresh document origin before returning a frame. The same check covers same-URL reloads and redirects.
 
 ## Limits
 
