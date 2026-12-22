@@ -4,6 +4,7 @@ import { createServer } from "node:net";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { waitForSafariLoad } from "./wir.js";
 
 const name = "Device Lab — iPhone 13 mini";
 const type = "com.apple.CoreSimulator.SimDeviceType.iPhone-13-mini";
@@ -107,21 +108,14 @@ export async function openSafari(url) {
             }
         }
         await simctl(["bootstatus", udid, "-b"], { timeout: 180000 });
-        // openurl returns before Safari renders, and white chrome can be stable during first launch.
-        const baseline = await capture();
-        await simctl(["openurl", udid, target.href], { timeout: 30000 });
-        const opened = Date.now();
-        let previous = baseline;
-        let changed = false;
-        const deadline = opened + 45000;
-        while (Date.now() < deadline) {
-            const current = await capture();
-            if (!changed && current.equals(baseline)) continue;
-            changed = true;
-            if (current.equals(previous) && Date.now() - opened >= 15000) break;
-            previous = current;
-        }
-        if (!changed) throw Error("Safari did not render a new frame within 45 seconds.");
+        const socketPath = (await simctl(["spawn", udid, "launchctl", "getenv", "RWI_LISTEN_SOCKET"], { timeout: 30000 })).trim();
+        if (!socketPath.endsWith("/com.apple.webinspectord_sim.socket"))
+            throw Error("Safari Web Inspector socket is unavailable.");
+        await waitForSafariLoad({
+            socketPath,
+            url: target.href,
+            navigate: () => simctl(["openurl", udid, target.href], { timeout: 30000 }),
+        });
     } catch (error) {
         await stop().catch(() => {});
         throw error;

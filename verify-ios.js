@@ -30,10 +30,30 @@ async function assertRedCenter(image) {
     }
 }
 
+let slowRequested = false;
 const page = createServer((request, response) => {
-    response.setHeader("Content-Type", "text/html; charset=utf-8");
     response.setHeader("Cache-Control", "no-store");
-    response.end('<meta name="viewport" content="width=device-width"><style>html,body{margin:0;min-height:100%;background:#ff0000}h1{color:white}</style><h1>Device Lab</h1><p>Safari on iPhone 13 mini</p>');
+    if (request.url === "/slow.js") {
+        slowRequested = true;
+        response.setHeader("Content-Type", "text/javascript; charset=utf-8");
+        const timer = setTimeout(() => response.end(`
+            window.addEventListener("load", () => {
+                document.documentElement.style.background = "#ff0000";
+                document.body.style.background = "#ff0000";
+                document.querySelector("h1").textContent = "Device Lab loaded";
+            });
+        `), 20000);
+        timer.unref();
+        response.on("close", () => clearTimeout(timer));
+        return;
+    }
+    response.setHeader("Content-Type", "text/html; charset=utf-8");
+    response.end(`
+        <meta name="viewport" content="width=device-width">
+        <style>html,body{margin:0;min-height:100%;background:white}h1{color:#174a7c}</style>
+        <h1>Device Lab loading</h1><p>Safari on iPhone 13 mini</p>
+        <script src="/slow.js"></script>
+    `);
 });
 page.listen(0, "127.0.0.1");
 await once(page, "listening");
@@ -49,13 +69,14 @@ try {
         }),
     ]);
     assert.match(incoming.headers["user-agent"], /iPhone.*Safari/);
+    assert.equal(slowRequested, true, "Safari did not request the delayed load fixture.");
     const image = await safari.frame();
     assert.equal(image.readUInt32BE(0), 0x89504e47);
     const width = image.readUInt32BE(16);
     const height = image.readUInt32BE(20);
     assert.ok(width > 900 && height > width);
     await assertRedCenter(image);
-    console.log(`Safari requested the local page and rendered its red background. PNG: ${width} × ${height}.`);
+    console.log(`Safari waited for the delayed load event and rendered its red background. PNG: ${width} × ${height}.`);
 } finally {
     page.close();
     page.closeAllConnections();
