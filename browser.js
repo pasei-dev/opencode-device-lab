@@ -4,13 +4,16 @@ import { createRequire } from "node:module";
 import { dirname, join, relative } from "node:path";
 import playwrightCore from "playwright-core/lib/coreBundle";
 import { createJobStore } from "./jobs.js";
+import { progressStream } from "./progress.js";
 import { nodeBin, packageRoot } from "./runtime.js";
 
 const maximum = 32 * 1024 * 1024;
 
-function execute(file, args, { timeout = 20000, signal, label = file, ...options } = {}) {
+function execute(file, args, { timeout = 20000, signal, label = file, progress, phase = "downloading", ...options } = {}) {
     return new Promise((resolve, reject) => {
-        execFile(file, args, { timeout, maxBuffer: maximum, encoding: "utf8", signal, ...options }, (error, stdout, stderr) => {
+        const stream = progress ? progressStream(progress, phase) : null;
+        const child = execFile(file, args, { timeout, maxBuffer: maximum, encoding: "utf8", signal, ...options }, (error, stdout, stderr) => {
+            stream?.end();
             if (!error) return resolve(stdout);
             if (signal?.aborted)
                 return reject(signal.reason instanceof Error ? signal.reason : Error("Chromium installation cancelled."));
@@ -18,6 +21,10 @@ function execute(file, args, { timeout = 20000, signal, label = file, ...options
             const reason = error.killed ? `${label} timed out after ${timeout} ms.` : `${label} failed: ${detail}`;
             reject(Error(reason));
         });
+        if (stream) {
+            child.stdout.on("data", stream.push);
+            child.stderr.on("data", stream.push);
+        }
     });
 }
 
@@ -51,6 +58,7 @@ export async function browserStatus({ check = stat, executable = headlessShell }
 
 export async function downloadBrowser({
     download = false,
+    progress = () => {},
     signal,
     run = execute,
     status = browserStatus,
@@ -61,18 +69,27 @@ export async function downloadBrowser({
     checkCli = stat,
 } = {}) {
     if (download !== true) throw Error("Explicit Chromium download approval is required.");
-    if ((await status()).installed) return { installed: true, already: true };
+    progress({ phase: "checking" });
+    if ((await status()).installed) {
+        progress({ phase: "ready", percent: 100 });
+        return { installed: true, already: true };
+    }
     const executable = cli || resolveCli();
     await checkCli(executable);
+    progress({ phase: "downloading" });
     await run(node, [executable, "install", "--only-shell", "chromium"], {
         cwd: root,
         env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH || "0" },
         signal,
+        progress,
+        phase: "downloading",
         timeout: 30 * 60 * 1000,
         label: "Chromium download",
     });
+    progress({ phase: "verifying" });
     const installed = await status();
     if (!installed.installed) throw Error("Chromium installer finished but the headless shell is unavailable.");
+    progress({ phase: "ready", percent: 100 });
     return installed;
 }
 

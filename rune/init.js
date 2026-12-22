@@ -22,6 +22,10 @@ module.exports = plugin.defineWindow((ctx) => {
     const agentActions = [
         "frame", "tap", "text", "key", "scroll", "back", "forward", "reload", "benchmark", "screenshot", "show",
     ];
+    const nativeActions = [
+        "status", "configure", "setup_chromium", "cancel_chromium_setup",
+        "setup_ios", "cancel_ios_setup", "close",
+    ];
     const devices = [
         { value: "mini", label: "iPhone 13 mini" },
         { value: "se", label: "iPhone SE" },
@@ -293,7 +297,8 @@ module.exports = plugin.defineWindow((ctx) => {
             openRequestId: request && typeof request === "object" ? request.requestId || "" : "",
             simulators: [], deviceTypes: [], inventoryGeneration: 0,
             installing: false, installCancelling: false, installJob: "", cancelled: false, installGeneration: 0,
-            browserInstalled: null, browserInstalling: false, browserCancelling: false, browserJob: "", browserCancelled: false, browserGeneration: 0, rpc: false,
+            browserInstalled: null, browserInstalling: false, browserCancelling: false, browserJob: "", browserCancelled: false, browserGeneration: 0, browserJobView: null, rpc: false,
+            simulatorJobView: null,
             ready: false, busy: false, testing: false, error: "",
         };
         panels.set(sessionId, state);
@@ -393,8 +398,112 @@ module.exports = plugin.defineWindow((ctx) => {
         return { sessionId, ...opened };
     }
 
+    function jobStatus(view) {
+        if (!view) return null;
+        return { ...view, ...(view.progress ? { progress: { ...view.progress } } : {}) };
+    }
+
+    function panelStatus(sessionId, state) {
+        return {
+            ready: !!state?.ready, live: !!state?.live, busy: !!state?.busy, testing: !!state?.testing,
+            pending: agentRequestPending(sessionId),
+            installing: !!state?.installing, installCancelling: !!state?.installCancelling,
+            browserInstalling: !!state?.browserInstalling, browserCancelling: !!state?.browserCancelling,
+            message: state?.message || "", error: state?.error || "",
+            config: state ? { ...state.config } : null,
+            browserInstalled: state?.browserInstalled ?? null,
+            browserJob: jobStatus(state?.browserJobView), simulatorJob: jobStatus(state?.simulatorJobView),
+            simulators: state?.simulators ?? [], deviceTypes: state?.deviceTypes ?? [],
+            metrics: state?.metrics, comparison: state?.comparison,
+            back: !!state?.back, forward: !!state?.forward, generation: state?.generation ?? 0,
+        };
+    }
+
+    function nativeResult(sessionId, action, state) {
+        return { sessionId, action, result: panelStatus(sessionId, state) };
+    }
+
+    function assertNativeIdle(sessionId, state) {
+        if (!state) throw Error("Open Device Lab with device_lab_open before using this action.");
+        if (agentRequestPending(sessionId) || state.busy || state.testing)
+            throw Error("Wait for the current Device Lab run to finish before changing the panel.");
+    }
+
+    function assertSetupIdle(sessionId, state) {
+        assertNativeIdle(sessionId, state);
+        if (state.installing || state.installCancelling || state.browserInstalling || state.browserCancelling)
+            throw Error("Wait for the current Device Lab setup to finish or cancel it first.");
+    }
+
+    async function agentNativeAction(args, context) {
+        const sessionId = context.targetSessionId || context.sessionId;
+        if (!sessionId) throw Error("Device Lab requires a session.");
+        const state = panels.get(sessionId);
+        if (args.action === "status") return nativeResult(sessionId, args.action, state);
+        if (args.action === "close") {
+            dispose(sessionId);
+            Layout.ClosePanel("simulation", { sessionId });
+            return { sessionId, action: args.action, result: { closed: true } };
+        }
+        assertNativeIdle(sessionId, state);
+        if (args.action === "configure") {
+            const validators = {
+                mode: value => ["emulate", "ios"].includes(value),
+                device: value => ["mini", "se", "pro", "pixel"].includes(value),
+                cpu: value => [1, 4, 6].includes(value),
+                network: value => ["native", "4g"].includes(value),
+                landscape: value => typeof value === "boolean",
+                bare: value => typeof value === "boolean",
+                simulator: value => typeof value === "string" && value.length <= 36,
+            };
+            if (!Object.hasOwn(validators, args.setting)) throw Error("Unknown Device Lab setting.");
+            if (!validators[args.setting](args.value)) throw Error(`Invalid ${args.setting} setting.`);
+            if (state.busy || state.testing || state.installing || state.installCancelling
+                || state.browserInstalling || state.browserCancelling)
+                throw Error("Wait for the current Device Lab setup to finish before changing settings.");
+            if (args.setting === "simulator" && state.config.mode !== "ios")
+                throw Error("Switch to Apple Simulator mode before selecting a Simulator.");
+            changeConfig(state, args.setting, args.value);
+            return nativeResult(sessionId, args.action, state);
+        }
+        if (args.action === "setup_chromium") {
+            if (args.download !== true) throw Error("Explicit Chromium download approval is required.");
+            if (state.config.mode !== "emulate") throw Error("Switch to Device emulation before Chromium setup.");
+            assertSetupIdle(sessionId, state);
+            task.spawn(() => setupBrowser(state, { sessionId }));
+            return nativeResult(sessionId, args.action, state);
+        }
+        if (args.action === "cancel_chromium_setup") {
+            if (!state.browserInstalling || state.browserCancelling)
+                throw Error("Chromium setup is not running or is already cancelling.");
+            await cancelBrowserSetup(state);
+            return nativeResult(sessionId, args.action, state);
+        }
+        if (args.action === "setup_ios") {
+            if (typeof args.deviceType !== "string" || !args.deviceType.startsWith("com.apple.CoreSimulator.SimDeviceType.")
+                || args.deviceType.length > 256)
+                throw Error("iOS setup requires an Apple deviceType identifier.");
+            if (typeof args.download !== "boolean")
+                throw Error("iOS setup requires an explicit download boolean; true needs your approval.");
+            if (state.config.mode !== "ios") throw Error("Switch to Apple Simulator mode before iOS setup.");
+            assertSetupIdle(sessionId, state);
+            task.spawn(() => setupIOS(state, {
+                sessionId, deviceType: args.deviceType, download: args.download,
+            }));
+            return nativeResult(sessionId, args.action, state);
+        }
+        if (args.action === "cancel_ios_setup") {
+            if (!state.installing || state.installCancelling)
+                throw Error("iOS setup is not running or is already cancelling.");
+            await cancelIOS(state);
+            return nativeResult(sessionId, args.action, state);
+        }
+        throw Error("Unknown Device Lab panel action.");
+    }
+
     async function agentAction(args, context) {
         const sessionId = context.targetSessionId || context.sessionId;
+        if (nativeActions.includes(args.action)) return agentNativeAction(args, context);
         if (!agentActions.includes(args.action)) throw Error("Unknown Device Lab panel action.");
         if (args.action === "tap" && (!Number.isFinite(args.x) || !Number.isFinite(args.y)))
             throw Error("Tap requires finite x and y coordinates.");
@@ -429,10 +538,13 @@ module.exports = plugin.defineWindow((ctx) => {
             changed.Fire();
         }
         const action = await request.response;
-        if (args.action === "frame" && fields.image && action.image) {
+        if ((args.action === "screenshot" || args.action === "frame" && fields.image) && action.image) {
             const { image, ...metadata } = action;
-            return { text: JSON.stringify({ sessionId, ...metadata }), image,
-                mimeType: action.safari ? "image/png" : "image/jpeg" };
+            const evidence = args.action === "frame"
+                ? { sessionId, ...metadata }
+                : { sessionId, action: args.action, ...metadata };
+            return { text: JSON.stringify(evidence), image,
+                mimeType: args.action === "screenshot" || action.safari ? "image/png" : "image/jpeg" };
         }
         return { sessionId, action: args.action, result: action };
     }
@@ -458,17 +570,21 @@ module.exports = plugin.defineWindow((ctx) => {
     });
     ctx.AddMcpTool({
         name: "device_lab_action",
-        description: "Drive the visible Device Lab panel opened by rune_device_lab_open: frame, tap, text, key, scroll, back, forward, reload, benchmark, screenshot, or show. Frame omits image data by default; set image=true to receive an MCP image. Safari input stays in Apple Simulator.",
+        description: "Drive the visible Device Lab panel opened by rune_device_lab_open. Preview actions: frame, tap, text, key, scroll, back, forward, reload, benchmark, screenshot, show. Native actions: status, configure, setup_chromium, cancel_chromium_setup, setup_ios, cancel_ios_setup, close. Frame image=true returns evidence as an MCP image; screenshot returns a PNG and its Downloads name. Setup starts a background job; poll status for progress. Download=true requires explicit user approval and host permission. Safari input stays in Apple Simulator.",
         inputSchema: {
             type: "object",
             properties: {
-                action: { type: "string", enum: agentActions },
+                action: { type: "string", enum: [...agentActions, ...nativeActions] },
                 x: { type: "number" },
                 y: { type: "number" },
                 text: { type: "string", maxLength: 4096 },
                 key: { type: "string", minLength: 1, maxLength: 32 },
                 dy: { type: "number" },
                 image: { type: "boolean" },
+                setting: { type: "string", enum: ["mode", "device", "cpu", "network", "landscape", "bare", "simulator"] },
+                value: {},
+                download: { type: "boolean" },
+                deviceType: { type: "string", minLength: 1, maxLength: 256 },
             },
             required: ["action"],
             additionalProperties: false,
@@ -520,6 +636,10 @@ module.exports = plugin.defineWindow((ctx) => {
                     state.browserCancelling = false;
                     state.browserCancelled = false;
                     state.browserJob = job.id;
+                    state.browserJobView = {
+                        ...state.browserJobView, state: "running",
+                        progress: { ...state.browserJobView?.progress, phase: "error", detail: error.message || String(error) },
+                    };
                     Toast.Error("Device Lab", error.message || String(error));
                     changed.Fire();
                     return;
@@ -531,6 +651,9 @@ module.exports = plugin.defineWindow((ctx) => {
         state.browserCancelling = false;
         state.browserCancelled = false;
         state.browserJob = "";
+        state.browserJobView = {
+            state: "error", error: "Chromium setup cancelled.", progress: { phase: "cancelled" },
+        };
         changed.Fire();
     }
 
@@ -540,6 +663,10 @@ module.exports = plugin.defineWindow((ctx) => {
         const job = state.browserJob;
         state.browserCancelled = true;
         state.browserCancelling = true;
+        state.browserJobView = {
+            ...state.browserJobView, state: "running",
+            progress: { ...state.browserJobView?.progress, phase: "cancelling" },
+        };
         changed.Fire();
         if (!job) return;
         try {
@@ -551,6 +678,10 @@ module.exports = plugin.defineWindow((ctx) => {
                 state.browserCancelling = false;
                 state.browserCancelled = false;
                 state.browserJob = job;
+                state.browserJobView = {
+                    ...state.browserJobView, state: "running",
+                    progress: { ...state.browserJobView?.progress, phase: "error", detail: error.message || String(error) },
+                };
                 Toast.Error("Device Lab", error.message || String(error));
                 changed.Fire();
                 return;
@@ -561,41 +692,54 @@ module.exports = plugin.defineWindow((ctx) => {
             state.browserCancelling = false;
             state.browserCancelled = false;
             state.browserJob = "";
+            state.browserJobView = {
+                state: "error", error: "Chromium setup cancelled.", progress: { phase: "cancelled" },
+            };
             changed.Fire();
         }
     }
 
-    async function setupBrowser(state) {
+    async function setupBrowser(state, agent = null) {
         if (state.browserInstalling || state.browserCancelling) return;
         const generation = ++state.browserGeneration;
         state.browserInstalling = true;
         state.browserCancelling = false;
         state.browserCancelled = false;
         state.browserJob = "";
+        state.browserJobView = { state: "running", progress: { phase: agent ? "waiting-approval" : "confirming" } };
         state.error = "";
         changed.Fire();
         let job;
         let retainJob = false;
         const current = () => generation === state.browserGeneration && panels.get(state.sessionId) === state;
         try {
-            const approved = await Dialog.ConfirmAsync({
-                title: "Download Chromium for Device emulation?",
-                body: "This large Playwright download uses significant network data and disk space. Nothing downloads without your approval. Apple Simulator does not need Chromium.",
-                confirmLabel: "Download Chromium",
-            });
-            if (!approved || state.browserCancelled || !current()) return;
-            job = await rpc("installBrowser", { download: true });
+            if (!agent) {
+                const approved = await Dialog.ConfirmAsync({
+                    title: "Download Chromium for Device emulation?",
+                    body: "This large Playwright download uses significant network data and disk space. Nothing downloads without your approval. Apple Simulator does not need Chromium.",
+                    confirmLabel: "Download Chromium",
+                });
+                if (!approved || state.browserCancelled || !current()) return;
+            }
+            job = agent
+                ? await rpc("agentInstallBrowser", { sessionId: agent.sessionId, download: true }, 300)
+                : await rpc("installBrowser", { download: true });
             if (state.browserCancelled || !current()) {
                 await finishLateBrowserCancellation(state, job);
                 return;
             }
             state.browserJob = job.id;
+            state.browserJobView = job;
+            changed.Fire();
             while (job.state === "running" && !state.browserCancelled && current()) {
                 await task.wait(1);
                 if (state.browserCancelled || !current()) return;
                 job = await rpc("browserInstall", { id: job.id });
+                state.browserJobView = job;
+                changed.Fire();
             }
             if (state.browserCancelled || !current()) return;
+            state.browserJobView = job;
             if (job.state !== "ready") throw Error(job.error || "Chromium setup failed.");
             if (!job.browser?.installed) throw Error("Chromium setup returned no installed browser.");
             state.browserInstalled = true;
@@ -613,6 +757,10 @@ module.exports = plugin.defineWindow((ctx) => {
             }
             if (!state.browserCancelled && current()) {
                 state.error = error.message || String(error);
+                state.browserJobView = {
+                    ...state.browserJobView, state: "error", error: state.error,
+                    progress: { ...state.browserJobView?.progress, phase: "error", detail: state.error },
+                };
                 Toast.Error("Device Lab", state.error);
             }
         } finally {
@@ -621,6 +769,12 @@ module.exports = plugin.defineWindow((ctx) => {
                 state.browserInstalling = retainJob;
                 state.browserCancelling = false;
                 state.browserJob = retainJob ? job.id : "";
+                if (!job) state.browserJobView = {
+                    state: "error", error: state.error || "Chromium setup cancelled.",
+                    progress: state.error
+                        ? { phase: "error", detail: state.error }
+                        : { phase: "cancelled" },
+                };
                 changed.Fire();
             }
         }
@@ -640,6 +794,10 @@ module.exports = plugin.defineWindow((ctx) => {
                     state.installCancelling = false;
                     state.cancelled = false;
                     state.installJob = job.id;
+                    state.simulatorJobView = {
+                        ...state.simulatorJobView, state: "running",
+                        progress: { ...state.simulatorJobView?.progress, phase: "error", detail: error.message || String(error) },
+                    };
                     Toast.Error("Device Lab", error.message || String(error));
                     changed.Fire();
                     return;
@@ -651,6 +809,9 @@ module.exports = plugin.defineWindow((ctx) => {
         state.installCancelling = false;
         state.cancelled = false;
         state.installJob = "";
+        state.simulatorJobView = {
+            state: "error", error: "iOS setup cancelled.", progress: { phase: "cancelled" },
+        };
         changed.Fire();
     }
 
@@ -660,6 +821,10 @@ module.exports = plugin.defineWindow((ctx) => {
         const job = state.installJob;
         state.cancelled = true;
         state.installCancelling = true;
+        state.simulatorJobView = {
+            ...state.simulatorJobView, state: "running",
+            progress: { ...state.simulatorJobView?.progress, phase: "cancelling" },
+        };
         changed.Fire();
         if (!job) return;
         try {
@@ -671,6 +836,10 @@ module.exports = plugin.defineWindow((ctx) => {
                 state.installCancelling = false;
                 state.cancelled = false;
                 state.installJob = job;
+                state.simulatorJobView = {
+                    ...state.simulatorJobView, state: "running",
+                    progress: { ...state.simulatorJobView?.progress, phase: "error", detail: error.message || String(error) },
+                };
                 Toast.Error("Device Lab", error.message || String(error));
                 changed.Fire();
                 return;
@@ -681,17 +850,24 @@ module.exports = plugin.defineWindow((ctx) => {
             state.installCancelling = false;
             state.cancelled = false;
             state.installJob = "";
+            state.simulatorJobView = {
+                state: "error", error: "iOS setup cancelled.", progress: { phase: "cancelled" },
+            };
             changed.Fire();
         }
     }
 
-    async function setupIOS(state) {
+    async function setupIOS(state, agent = null) {
         if (state.installing || state.installCancelling) return;
         const generation = ++state.installGeneration;
         state.installing = true;
         state.installCancelling = false;
         state.cancelled = false;
         state.installJob = "";
+        state.simulatorJobView = {
+            state: "running",
+            progress: { phase: agent ? "checking" : "confirming" },
+        };
         state.error = "";
         changed.Fire();
         let job;
@@ -699,7 +875,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const current = () => generation === state.installGeneration && panels.get(state.sessionId) === state;
         try {
             if (!await refreshSimulators(state, generation) || state.cancelled || !current()) return;
-            const deviceType = await Dialog.SelectAsync({
+            const deviceType = agent ? agent.deviceType : await Dialog.SelectAsync({
                 title: "Choose an iOS Simulator model",
                 body: "Device Lab can create any model supported by Apple’s iOS runtimes.",
                 options: state.deviceTypes.map(type => ({ value: type.identifier, label: type.name })),
@@ -707,24 +883,39 @@ module.exports = plugin.defineWindow((ctx) => {
             });
             if (!deviceType || state.cancelled || !current()) return;
             const type = state.deviceTypes.find(item => item.identifier === deviceType);
-            const approved = await Dialog.ConfirmAsync({
-                title: `Set up ${type?.name ?? "Simulator"}?`,
-                body: "Device Lab will create and select this Simulator. If no compatible runtime is installed, Apple’s large iOS runtime will be downloaded.",
-                confirmLabel: "Set up iOS",
-            });
-            if (!approved || state.cancelled || !current()) return;
-            job = await rpc("installSimulator", { deviceType, download: true });
+            if (!agent) {
+                const approved = await Dialog.ConfirmAsync({
+                    title: `Set up ${type?.name ?? "Simulator"}?`,
+                    body: "Device Lab will create and select this Simulator. If no compatible runtime is installed, Apple’s large iOS runtime will be downloaded.",
+                    confirmLabel: "Set up iOS",
+                });
+                if (!approved || state.cancelled || !current()) return;
+            }
+            if (agent?.download) {
+                state.simulatorJobView = { state: "running", progress: { phase: "waiting-approval" } };
+                changed.Fire();
+            }
+            job = agent
+                ? await rpc("agentInstallSimulator", {
+                    sessionId: agent.sessionId, deviceType, download: agent.download,
+                }, 300)
+                : await rpc("installSimulator", { deviceType, download: true });
             if (state.cancelled || !current()) {
                 await finishLateIOSCancellation(state, job);
                 return;
             }
             state.installJob = job.id;
+            state.simulatorJobView = job;
+            changed.Fire();
             while (job.state === "running" && !state.cancelled && current()) {
                 await task.wait(1);
                 if (state.cancelled || !current()) return;
                 job = await rpc("simulatorInstall", { id: job.id });
+                state.simulatorJobView = job;
+                changed.Fire();
             }
             if (state.cancelled || !current()) return;
+            state.simulatorJobView = job;
             if (job.state !== "ready") throw Error(job.error || "Simulator setup failed.");
             state.config.simulator = job.device.udid;
             if (!await refreshSimulators(state, generation) || !current()) return;
@@ -743,6 +934,10 @@ module.exports = plugin.defineWindow((ctx) => {
             }
             if (!state.cancelled && current()) {
                 state.error = error.message || String(error);
+                state.simulatorJobView = {
+                    ...state.simulatorJobView, state: "error", error: state.error,
+                    progress: { ...state.simulatorJobView?.progress, phase: "error", detail: state.error },
+                };
                 Toast.Error("Device Lab", state.error);
             }
         } finally {
@@ -751,9 +946,69 @@ module.exports = plugin.defineWindow((ctx) => {
                 state.installing = retainJob;
                 state.installCancelling = false;
                 state.installJob = retainJob ? job.id : "";
+                if (!job) state.simulatorJobView = {
+                    state: "error", error: state.error || "iOS setup cancelled.",
+                    progress: state.error
+                        ? { phase: "error", detail: state.error }
+                        : { phase: "cancelled" },
+                };
                 changed.Fire();
             }
         }
+    }
+
+    function changeConfig(state, key, value) {
+        const config = state.config;
+        if (state.busy || state.testing || state.installing || state.installCancelling
+            || state.browserInstalling || state.browserCancelling || config[key] === value) return;
+        config[key] = value;
+        if (key === "simulator") {
+            changed.Fire();
+            task.spawn(async () => {
+                const current = () => panels.get(state.sessionId) === state && config.mode === "ios"
+                    && config.simulator === value && !state.busy && !state.testing
+                    && !state.installing && !state.installCancelling
+                    && !state.browserInstalling && !state.browserCancelling;
+                try {
+                    if (value) await rpc("selectSimulator", { udid: value });
+                } catch (error) {
+                    if (!legacy) {
+                        if (current()) {
+                            state.error = error.message || String(error);
+                            changed.Fire();
+                        }
+                        return;
+                    }
+                }
+                if (current() && state.ready && config.url) send(state, true);
+            });
+            return;
+        }
+        if (key === "mode" && value === "ios") {
+            Object.assign(config, { device: "mini", cpu: 1, network: "native", landscape: false });
+            changed.Fire();
+            task.spawn(async () => {
+                try {
+                    if (!await refreshSimulators(state)) return;
+                } catch (error) {
+                    if (!legacy) {
+                        if (panels.get(state.sessionId) === state && config.mode === "ios"
+                            && !state.busy && !state.testing && !state.installing && !state.installCancelling
+                            && !state.browserInstalling && !state.browserCancelling) {
+                            state.error = error.message || String(error);
+                            changed.Fire();
+                        }
+                        return;
+                    }
+                }
+                if (panels.get(state.sessionId) === state && config.mode === "ios"
+                    && !state.busy && !state.testing && !state.installing && !state.installCancelling
+                    && !state.browserInstalling && !state.browserCancelling && state.ready && config.url) send(state, true);
+            });
+            return;
+        }
+        if (state.ready) send(state, key !== "bare" && !!config.url);
+        else changed.Fire();
     }
 
     function toolbar(view, state, width) {
@@ -767,53 +1022,7 @@ module.exports = plugin.defineWindow((ctx) => {
             helpSide: "top", onPress: disabled ? undefined : view.Handler(action),
         });
         function change(key, value) {
-            if (state.busy || state.testing || state.installing || state.browserInstalling || config[key] === value) return;
-            config[key] = value;
-            if (key === "simulator") {
-                changed.Fire();
-                task.spawn(async () => {
-                    const current = () => panels.get(state.sessionId) === state && config.mode === "ios"
-                        && config.simulator === value && !state.busy && !state.testing
-                        && !state.installing && !state.browserInstalling;
-                    try {
-                        if (value) await rpc("selectSimulator", { udid: value });
-                    } catch (error) {
-                        if (!legacy) {
-                            if (current()) {
-                                state.error = error.message || String(error);
-                                changed.Fire();
-                            }
-                            return;
-                        }
-                    }
-                    if (current() && state.ready && config.url) send(state, true);
-                });
-                return;
-            }
-            if (key === "mode" && value === "ios") {
-                Object.assign(config, { device: "mini", cpu: 1, network: "native", landscape: false });
-                changed.Fire();
-                task.spawn(async () => {
-                    try {
-                        if (!await refreshSimulators(state)) return;
-                    } catch (error) {
-                        if (!legacy) {
-                            if (panels.get(state.sessionId) === state && config.mode === "ios"
-                                && !state.busy && !state.testing && !state.installing && !state.browserInstalling) {
-                                state.error = error.message || String(error);
-                                changed.Fire();
-                            }
-                            return;
-                        }
-                    }
-                    if (panels.get(state.sessionId) === state && config.mode === "ios"
-                        && !state.busy && !state.testing && !state.installing
-                        && !state.browserInstalling && state.ready && config.url) send(state, true);
-                });
-                return;
-            }
-            if (state.ready) send(state, key !== "bare" && !!config.url);
-            else changed.Fire();
+            changeConfig(state, key, value);
         }
         function select(key) {
             const unavailable = ios && key !== "device";
@@ -952,6 +1161,41 @@ module.exports = plugin.defineWindow((ctx) => {
         return [ui.col({ w: "full", px: 12, py: 8, gap: 8 }, rows)];
     }
 
+    function downloadRows(state) {
+        const rows = [];
+        const labels = {
+            starting: "Starting", confirming: "Waiting for confirmation", "waiting-approval": "Waiting for approval",
+            checking: "Checking installation", downloading: "Downloading", verifying: "Verifying installation",
+            creating: "Creating Simulator", cancelling: "Cancelling", ready: "Ready", error: "Failed",
+            cancelled: "Cancelled",
+        };
+        const append = (key, label, active, cancelling, job) => {
+            if (!active && !cancelling) return;
+            const progress = job?.progress ?? { phase: "starting" };
+            const percent = Number.isFinite(progress.percent)
+                ? Math.min(100, Math.max(0, progress.percent)) : undefined;
+            const phase = labels[progress.phase] ?? "Working";
+            rows.push(ui.col({ key: `device-lab-${key}-progress`, px: 12, py: 6, gap: 4 }, [
+                ui.row({ w: "full", align: "center", gap: 8 }, [
+                    ui.text(`${label} · ${phase}${percent === undefined ? "" : ` · ${Math.round(percent)}%`}`, {
+                        size: 12, grow: 1,
+                    }),
+                    ...(cancelling ? [ui.text("Cancelling…", { size: 12, color: "text-weak" })] : []),
+                ]),
+                ui.progressBar({
+                    w: "full", height: 4, label: `${label} download progress`,
+                    ...(percent === undefined ? { indeterminate: true } : { value: percent, max: 100 }),
+                }),
+                ...(progress.detail ? [ui.text(progress.detail, {
+                    size: 11, wrap: true, maxLines: 2, color: "text-weak",
+                })] : []),
+            ]));
+        };
+        append("chromium", "Chromium", state.browserInstalling, state.browserCancelling, state.browserJobView);
+        append("ios", "iOS", state.installing, state.installCancelling, state.simulatorJobView);
+        return rows;
+    }
+
     ctx.AddPanel({
         id: "simulation",
         title: "Device Lab",
@@ -968,6 +1212,7 @@ module.exports = plugin.defineWindow((ctx) => {
             if (!state) return ui.text("Connecting…");
             return ui.col({ w: "full", h: "full", minH: 0 }, [
                 toolbar(view, state, props.width ?? 540),
+                ...downloadRows(state),
                 ...(state.ready || !state.message ? [] : [ui.row({ align: "center", px: 12, py: 6, gap: 8 }, [
                     ui.text(state.message, { grow: 1, size: 12, wrap: true }),
                     ui.button({

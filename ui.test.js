@@ -873,8 +873,13 @@ test("embedded Rune acknowledges agent opens after frames and actions with reque
     const runId = "fake-agent-run";
     const openRequestId = "12345678-1234-1234-1234-123456789012";
     const actionRequestId = "abcdefab-cdef-abcd-efab-cdefabcdefab";
+    const screenshotRequestId = "11111111-1111-1111-1111-111111111111";
     const errorRequestId = "00000000-0000-0000-0000-000000000001";
     const errorMessage = "Agent action failed.";
+    const screenshotResult = {
+        name: "Device Lab mini 1700000000000.png", image: png, width: 1, height: 1,
+        url: "http://example.test/", generation: 0, mode: "emulate",
+    };
     let releaseFrame = () => {};
     const frameGate = new Promise(resolve => { releaseFrame = resolve; });
     t.after(() => releaseFrame());
@@ -900,6 +905,7 @@ test("embedded Rune acknowledges agent opens after frames and actions with reque
         if (input.action === "tap" || input.action === "text") return { body: {
             ok: true, action: input.action, id: input.id, x: input.x, y: input.y,
         } };
+        if (input.action === "screenshot" && input.id === runId) return { body: screenshotResult };
         if (input.action === "fail") return { status: 500, body: { error: errorMessage } };
         throw Error(`Unexpected API call: ${input.action}`);
     });
@@ -951,6 +957,19 @@ test("embedded Rune acknowledges agent opens after frames and actions with reque
         requestId: actionRequestId,
         result: { ok: true, action: "tap", id: runId, x: 30, y: 40 },
     });
+
+    await page.evaluate(detail => window.dispatchEvent(new CustomEvent("opencode:message", { detail })), {
+        action: "screenshot", fields: {}, requestId: screenshotRequestId,
+    });
+    await page.waitForFunction(requestId => window.deviceLabMessages.some(message => message.requestId === requestId),
+        screenshotRequestId);
+    const screenshot = requests.find(input => input.action === "screenshot");
+    assert.equal(screenshot.id, runId);
+    const screenshotReport = await page.evaluate(requestId => window.deviceLabMessages.find(message =>
+        message.requestId === requestId), screenshotRequestId);
+    assert.deepEqual(screenshotReport, { requestId: screenshotRequestId, result: screenshotResult });
+    assert.ok(await page.evaluate(name => window.deviceLabMessages.some(report =>
+        report.notice === `Saved ${name} in Downloads`), screenshotResult.name));
 
     await page.evaluate(detail => window.dispatchEvent(new CustomEvent("opencode:message", { detail })), {
         action: "fail", fields: {}, requestId: errorRequestId,

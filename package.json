@@ -23,6 +23,7 @@
     "browser.js",
     "simulator.js",
     "jobs.js",
+    "progress.js",
     "png.js",
     "ios.js",
     "wir.js",

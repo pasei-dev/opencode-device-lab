@@ -180,7 +180,10 @@ async function handle(input) {
         const png = safari ? await safari.frame() : await page.screenshot({ type: "png" });
         const name = `Device Lab ${active.config.mode === "ios" ? "ios-simulator" : active.config.device} ${Date.now()}.png`;
         await writeFile(join(downloads, name), png, { flag: "wx", mode: 0o600 });
-        return { name };
+        return {
+            name, image: png.toString("base64"), ...pngDimensions(png),
+            url: active.config.url, generation: active.generation, mode: active.config.mode,
+        };
     }
     if (safari) {
         if (input.action === "show") {

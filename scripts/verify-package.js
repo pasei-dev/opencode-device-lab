@@ -28,10 +28,12 @@ const usage = 'Usage: node scripts/verify-package.js "$(command -v opencode)"';
 const methods = [
     "browserStatus",
     "installBrowser",
+    "agentInstallBrowser",
     "browserInstall",
     "cancelBrowserInstall",
     "simulators",
     "installSimulator",
+    "agentInstallSimulator",
     "simulatorInstall",
     "cancelSimulatorInstall",
     "selectSimulator",
@@ -596,6 +598,8 @@ async function checkRegistration(installedRoot) {
     assert.match(files.get("init.js"), /Server\.RpcAsync\("device-lab"/);
     assert.match(files.get("init.js"), /name: "device_lab_open"/);
     assert.match(files.get("init.js"), /name: "device_lab_action"/);
+    assert.match(files.get("init.js"), /"setup_chromium"/);
+    assert.match(files.get("init.js"), /ui\.progressBar/);
     assert.match(files.get("init.js"), /context\.targetSessionId \|\| context\.sessionId/);
     await saveJson("gui-registration", { directory: bundle.directory, manifest: bundle.manifest, revision: bundle.revision, files: [...files.keys()] });
     await evidence(`GUI export is registered as device-lab contract 1.22 with both agent MCP tools; manifest and init.js match the installed package (${files.size} files)`);
@@ -629,6 +633,7 @@ async function checkRpcAndBrowserJobs() {
     assert.deepEqual(initial, { installed: false });
     await rpc("installBrowser", {}, 400);
     await rpc("installBrowser", { download: false }, 400);
+    await rpc("agentInstallBrowser", {}, 400);
     assert.equal((await installerEvents()).length, 0, "rejected browser setup invoked the installer");
     assert.equal(await pathExists(state.chromiumTarget), false);
     assert.equal(await pathExists(state.chromiumWrapper), false);
@@ -638,6 +643,7 @@ async function checkRpcAndBrowserJobs() {
     assert.deepEqual(inventory, { configured: null, devices: [], deviceTypes: [] });
     const beforeInvalid = await readFile(state.simctlLog, "utf8");
     await rpc("installSimulator", {}, 400);
+    await rpc("agentInstallSimulator", {}, 400);
     await rpc("selectSimulator", {}, 400);
     const missingInstall = await rpc("simulatorInstall", { id: "missing-package-gate-job" }, 400);
     const missingCancel = await rpc("cancelSimulatorInstall", { id: "missing-package-gate-job" }, 400);
@@ -645,6 +651,28 @@ async function checkRpcAndBrowserJobs() {
     assert.equal(missingCancel.body?.type, "job-not-found");
     assert.equal(await readFile(state.simctlLog, "utf8"), beforeInvalid, "invalid Simulator RPCs reached xcrun");
     await evidence("all Simulator RPC routes are registered; inventory is fake/read-only and invalid setup makes no Simulator changes");
+
+    const agentInstall = rpcOutput(await rpc("agentInstallSimulator", {
+        sessionId: state.sessionId,
+        deviceType: "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro",
+        download: false,
+    }));
+    assert.equal(agentInstall.state, "running");
+    assert.equal(typeof agentInstall.id, "string");
+    const agentError = await waitFor("agent Simulator job without download", async () => {
+        const view = rpcOutput(await rpc("simulatorInstall", { id: agentInstall.id }));
+        return view.state === "error" ? view : null;
+    });
+    assert.equal(agentError.error, "Unknown iOS Simulator model. List the available models and choose one.");
+    assert.equal(agentError.progress.phase, "error");
+    const agentSimctlCalls = (await readFile(state.simctlLog, "utf8")).slice(beforeInvalid.length).split("\n").filter(Boolean).sort();
+    assert.deepEqual(agentSimctlCalls, [
+        "simctl list devices available --json",
+        "simctl list devicetypes --json",
+        "simctl list runtimes --json",
+    ]);
+    assert.equal(await pathExists(state.forbiddenLog), false, "agent Simulator setup without download invoked an installer");
+    await evidence(`agent Simulator job ${agentInstall.id.slice(0, 8)} needed no approval or download and polled to the empty-inventory error after read-only inventory calls`);
 
     const cancelled = rpcOutput(await rpc("installBrowser", { download: true }));
     assert.equal(cancelled.state, "running");
@@ -657,6 +685,7 @@ async function checkRpcAndBrowserJobs() {
         return view.state === "error" ? view : null;
     });
     assert.match(cancelledView.error, /cancelled/i);
+    assert.equal(cancelledView.progress.phase, "error");
     await waitFor("fake installer SIGTERM", async () => (await installerEvents()).some(event => event.event === "sigterm"));
     assert.equal(await pathExists(state.chromiumTarget), false, "cancelled installer created Chromium");
     assert.equal(await pathExists(state.chromiumWrapper), false, "cancelled installer created a wrapper");
@@ -672,6 +701,7 @@ async function checkRpcAndBrowserJobs() {
         return view.state === "ready" ? view : null;
     }, 30000);
     assert.deepEqual(ready.browser, { installed: true });
+    assert.deepEqual(ready.progress, { phase: "ready", percent: 100 });
     assert.deepEqual(rpcOutput(await rpc("browserStatus", {})), { installed: true });
     const wrapper = await lstat(state.chromiumWrapper);
     assert.ok(wrapper.isFile(), "fake installer did not write a wrapper file");

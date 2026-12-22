@@ -19,6 +19,7 @@ import {
 
 const empty = { type: "object", additionalProperties: false };
 const downloadAction = "device_lab.install_ios.download";
+const browserDownloadAction = "device_lab.install_browser.download";
 const result = value => ({ content: JSON.stringify(value, null, 2) });
 
 export function createDeviceLabPlugin({
@@ -42,7 +43,8 @@ export function createDeviceLabPlugin({
         id: "device-lab",
         async setup(ctx) {
             const permissionHook = await ctx.permission.hook("evaluate", evaluation => {
-                if (evaluation.action === downloadAction && evaluation.effect !== "deny")
+                if ((evaluation.action === downloadAction || evaluation.action === browserDownloadAction)
+                    && evaluation.effect !== "deny")
                     evaluation.effect = "ask";
             });
             async function installAndWait(input, context) {
@@ -71,10 +73,30 @@ export function createDeviceLabPlugin({
             const rpc = await ctx.rpc.register(DeviceLab, {
                 browserStatus: async () => checkBrowser(),
                 installBrowser: async input => startBrowser(input),
+                agentInstallBrowser: async input => {
+                    await ctx.permission.assert({
+                        sessionID: input.sessionId,
+                        action: browserDownloadAction,
+                        resources: ["chromium"],
+                        metadata: { download: true },
+                    });
+                    return startBrowser({ download: true });
+                },
                 browserInstall: async (input, context) => jobResult(context, () => getBrowserJob(input.id)),
                 cancelBrowserInstall: async (input, context) => jobResult(context, () => cancelBrowser(input.id)),
                 simulators: async (input, context) => inventory({ signal: context.signal }),
                 installSimulator: async input => startInstall(input),
+                agentInstallSimulator: async input => {
+                    if (input.download === true) {
+                        await ctx.permission.assert({
+                            sessionID: input.sessionId,
+                            action: downloadAction,
+                            resources: [input.deviceType],
+                            metadata: { deviceType: input.deviceType },
+                        });
+                    }
+                    return startInstall({ deviceType: input.deviceType, download: input.download ?? false });
+                },
                 simulatorInstall: async (input, context) => jobResult(context, () => getInstall(input.id)),
                 cancelSimulatorInstall: async (input, context) => jobResult(context, () => cancelInstall(input.id)),
                 selectSimulator: async (input, context) => select({ ...input, signal: context.signal }),

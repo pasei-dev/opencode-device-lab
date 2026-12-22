@@ -113,10 +113,12 @@ test("plugin and RPC registration expose the Device Lab public methods", async (
     const methods = [
         "browserStatus",
         "installBrowser",
+        "agentInstallBrowser",
         "browserInstall",
         "cancelBrowserInstall",
         "simulators",
         "installSimulator",
+        "agentInstallSimulator",
         "simulatorInstall",
         "cancelSimulatorInstall",
         "selectSimulator",
@@ -268,6 +270,112 @@ test("agent installation without a download does not request permission", async 
 
     await harness.tools.get("install_ios").execute({ deviceType, download: false }, toolContext());
 
+    assert.equal(harness.permissionCalls.length, 0);
+});
+
+test("session RPC downloads require host approval before starting either job", async () => {
+    const starts = [];
+    const harness = await createHarness({
+        startBrowser: input => {
+            starts.push({ method: "browser", input });
+            return { id: "must-not-start-browser", state: "running" };
+        },
+        startInstall: input => {
+            starts.push({ method: "simulator", input });
+            return { id: "must-not-start-simulator", state: "running" };
+        },
+        assertPermission: async () => { throw Error("approval denied"); },
+    });
+    const sessionId = "session-rpc";
+
+    await assert.rejects(harness.handlers.agentInstallBrowser({ sessionId, download: true }), /approval denied/);
+    await assert.rejects(harness.handlers.agentInstallSimulator({ sessionId, deviceType, download: true }), /approval denied/);
+
+    assert.deepEqual(starts, []);
+    assert.deepEqual(harness.permissionCalls, [
+        {
+            sessionID: sessionId,
+            action: "device_lab.install_browser.download",
+            resources: ["chromium"],
+            metadata: { download: true },
+        },
+        {
+            sessionID: sessionId,
+            action: "device_lab.install_ios.download",
+            resources: [deviceType],
+            metadata: { deviceType },
+        },
+    ]);
+    for (const action of ["device_lab.install_browser.download", "device_lab.install_ios.download"]) {
+        const allowed = { action, effect: "allow" };
+        await harness.evaluatePermission(allowed);
+        assert.equal(allowed.effect, "ask");
+        const denied = { action, effect: "deny" };
+        await harness.evaluatePermission(denied);
+        assert.equal(denied.effect, "deny");
+    }
+    const unrelated = { action: "read", effect: "allow" };
+    await harness.evaluatePermission(unrelated);
+    assert.equal(unrelated.effect, "allow");
+});
+
+test("approved session RPC downloads forward only installer inputs", async () => {
+    const browserJob = { id: "browser-job-agent", state: "running" };
+    const simulatorJob = { id: "simulator-job-agent", state: "running" };
+    const starts = [];
+    const harness = await createHarness({
+        startBrowser: input => {
+            starts.push({ method: "browser", input });
+            return browserJob;
+        },
+        startInstall: input => {
+            starts.push({ method: "simulator", input });
+            return simulatorJob;
+        },
+    });
+
+    assert.equal(await harness.handlers.agentInstallBrowser({ sessionId: "session-browser", download: true }), browserJob);
+    assert.equal(await harness.handlers.agentInstallSimulator({
+        sessionId: "session-simulator", deviceType, download: true,
+    }), simulatorJob);
+    assert.deepEqual(starts, [
+        { method: "browser", input: { download: true } },
+        { method: "simulator", input: { deviceType, download: true } },
+    ]);
+    assert.deepEqual(harness.permissionCalls, [
+        {
+            sessionID: "session-browser",
+            action: "device_lab.install_browser.download",
+            resources: ["chromium"],
+            metadata: { download: true },
+        },
+        {
+            sessionID: "session-simulator",
+            action: "device_lab.install_ios.download",
+            resources: [deviceType],
+            metadata: { deviceType },
+        },
+    ]);
+});
+
+test("session RPC Simulator installation with false or omitted download needs no approval", async () => {
+    const job = { id: "simulator-job-no-download", state: "running" };
+    const starts = [];
+    const harness = await createHarness({
+        startInstall: input => {
+            starts.push(input);
+            return job;
+        },
+    });
+    const input = { sessionId: "session-simulator", deviceType };
+
+    assert.equal(await harness.handlers.agentInstallSimulator({ ...input, download: false }), job);
+    assert.equal(await harness.handlers.agentInstallSimulator(input), job);
+
+    assert.deepEqual(starts, [
+        { deviceType, download: false },
+        { deviceType, download: false },
+    ]);
     assert.equal(harness.permissionCalls.length, 0);
 });
 

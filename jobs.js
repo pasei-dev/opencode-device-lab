@@ -12,6 +12,7 @@ export function createJobStore(resultKey, install, label) {
         return {
             id: job.id,
             state: job.state,
+            ...(job.progress ? { progress: { ...job.progress } } : {}),
             ...(job.result ? { [resultKey]: job.result } : {}),
             ...(job.error ? { error: job.error } : {}),
         };
@@ -35,25 +36,33 @@ export function createJobStore(resultKey, install, label) {
         const operation = injected || install;
         const id = randomUUID();
         const controller = new AbortController();
-        const job = { id, state: "running", controller, result: null, error: "", timer: null };
+        const job = {
+            id, state: "running", controller, result: null, error: "", timer: null,
+            progress: { phase: "starting" },
+        };
         jobs.set(id, job);
         const settled = () => {
             job.timer = setTimeout(() => jobs.delete(id), retention);
             job.timer.unref();
         };
+        const progress = update => {
+            job.progress = { ...job.progress, ...update };
+        };
         let pending;
         try {
-            pending = operation({ ...input, signal: controller.signal });
+            pending = operation({ ...input, signal: controller.signal, progress });
         } catch (error) {
             pending = Promise.reject(error);
         }
         job.promise = Promise.resolve(pending).then(result => {
             job.result = result;
             job.state = "ready";
+            job.progress = { phase: "ready", percent: 100 };
             settled();
         }, error => {
             job.error = error?.message || String(error);
             job.state = "error";
+            progress({ phase: "error", detail: job.error });
             settled();
         });
         return view(job);

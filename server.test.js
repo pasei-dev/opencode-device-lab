@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { request } from "node:http";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { createServer, request } from "node:http";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -59,6 +61,8 @@ function post(origin, input) {
 }
 
 test("shutdown during Safari replacement does not open another preview", { timeout: 20000 }, async t => {
+    const downloads = await mkdtemp(join(tmpdir(), "device-lab-server-"));
+    t.after(() => rm(downloads, { recursive: true, force: true }));
     const child = spawn(process.execPath, [
         "--experimental-loader",
         join(here, "server.test-loader.js"),
@@ -70,6 +74,7 @@ test("shutdown during Safari replacement does not open another preview", { timeo
             ...process.env,
             PLAYWRIGHT_BROWSERS_PATH: "0",
             DEVICE_LAB_CHROMIUM_EXECUTABLE: join(here, "missing-test-chromium"),
+            DEVICE_LAB_DOWNLOADS: downloads,
         },
         stdio: ["pipe", "pipe", "pipe", "ipc"],
     });
@@ -162,6 +167,16 @@ test("shutdown during Safari replacement does not open another preview", { timeo
     assert.equal(rotated.status, 200);
     assert.equal(rotated.body.width, 812);
     assert.equal(rotated.body.height, 375);
+    const screenshot = await within(post(origin, { action: "screenshot", id: first.body.id }), 5000, "Safari screenshot");
+    assert.equal(screenshot.status, 200);
+    assert.match(screenshot.body.name, /^Device Lab ios-simulator \d+\.png$/);
+    const saved = await readFile(join(downloads, screenshot.body.name));
+    assert.equal((await stat(join(downloads, screenshot.body.name))).mode & 0o777, 0o600);
+    assert.deepEqual(Buffer.from(screenshot.body.image, "base64"), saved);
+    assert.deepEqual(screenshot.body, {
+        name: screenshot.body.name, image: saved.toString("base64"), width: 812, height: 375,
+        url: target, generation: 0, mode: "ios",
+    });
 
     const replacement = post(origin, input).then(
         response => ({ response }),
@@ -195,4 +210,86 @@ test("shutdown during Safari replacement does not open another preview", { timeo
     assert.equal(messages.filter(message => message?.type === "close").length, 1);
     assert.equal(messages.filter(message => message?.type === "launch").length, 0,
         "Missing Chromium or iOS mode must not launch Chromium.");
+});
+
+test("emulation screenshot returns the saved PNG bytes and metadata", { timeout: 60000 }, async t => {
+    const downloads = await mkdtemp(join(tmpdir(), "device-lab-server-"));
+    t.after(() => rm(downloads, { recursive: true, force: true }));
+    const fixture = createServer((request, response) => {
+        response.setHeader("Content-Type", "text/html");
+        response.end("<!doctype html><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>body{margin:0}</style>");
+    });
+    fixture.listen(0, "127.0.0.1");
+    await new Promise((resolve, reject) => {
+        fixture.once("listening", resolve);
+        fixture.once("error", reject);
+    });
+    t.after(() => {
+        fixture.closeAllConnections();
+        fixture.close();
+    });
+    const url = `http://127.0.0.1:${fixture.address().port}/`;
+    const child = spawn(process.execPath, [join(here, "server.js"), "--managed"], {
+        cwd: here,
+        env: {
+            ...process.env,
+            PLAYWRIGHT_BROWSERS_PATH: "0",
+            DEVICE_LAB_DOWNLOADS: downloads,
+            DEVICE_LAB_SIMULATOR_ID_FILE: join(downloads, "missing-simulator-id"),
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stderr = "";
+    let exitResult;
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", chunk => {
+        stderr = (stderr + chunk).slice(-8192);
+    });
+    const exited = new Promise(resolve => {
+        child.once("error", error => resolve({ error }));
+        child.once("exit", (code, signal) => resolve({ code, signal }));
+    }).then(result => {
+        exitResult = result;
+        return result;
+    });
+    t.after(async () => {
+        if (exitResult) return;
+        child.stdin.end();
+        const result = await within(exited, 5000, "emulation companion cleanup");
+        if (result.error) throw result.error;
+    });
+    const origin = await within(new Promise((resolve, reject) => {
+        let stdout = "";
+        child.stdout.setEncoding("utf8");
+        child.stdout.on("data", chunk => {
+            stdout += chunk;
+            const match = stdout.match(/Device Lab: (http:\/\/127\.0\.0\.1:\d+\/)/);
+            if (match) resolve(new URL(match[1]));
+        });
+        child.once("error", reject);
+        child.once("exit", (code, signal) => {
+            reject(Error(`Child exited before listening (code ${code}, signal ${signal}). ${stderr}`));
+        });
+    }), 5000, "emulation server startup");
+
+    const run = await within(post(origin, {
+        action: "run", panel, url, mode: "emulate", device: "mini",
+        cpu: 1, network: "native", landscape: false,
+    }), 10000, "emulation run");
+    assert.equal(run.status, 200, JSON.stringify(run.body));
+    assert.equal(run.body.width, 375);
+    assert.equal(run.body.height, 812);
+    const screenshot = await within(post(origin, { action: "screenshot", id: run.body.id }), 10000, "emulation screenshot");
+    assert.equal(screenshot.status, 200, JSON.stringify(screenshot.body));
+    assert.match(screenshot.body.name, /^Device Lab mini \d+\.png$/);
+    const path = join(downloads, screenshot.body.name);
+    const saved = await readFile(path);
+    assert.equal(saved.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+    assert.equal((await stat(path)).mode & 0o777, 0o600);
+    assert.deepEqual(Buffer.from(screenshot.body.image, "base64"), saved);
+    assert.deepEqual(screenshot.body, {
+        name: screenshot.body.name, image: saved.toString("base64"),
+        width: saved.readUInt32BE(16), height: saved.readUInt32BE(20),
+        url, generation: 0, mode: "emulate",
+    });
 });

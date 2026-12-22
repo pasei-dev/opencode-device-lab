@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { EventEmitter } from "node:events";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -267,12 +270,14 @@ test("installSimulator uses the latest compatible runtime and is idempotent for 
         ],
     });
     let downloads = 0;
+    const updates = [];
     const options = {
         deviceType: type,
         download: false,
         idFile,
         run: fake.run,
         downloadRuntime: async () => { downloads += 1; },
+        progress: update => updates.push(update),
     };
 
     const created = await installSimulator(options);
@@ -297,6 +302,13 @@ test("installSimulator uses the latest compatible runtime and is idempotent for 
     assert.equal(existing.deviceTypeIdentifier, type);
     assert.equal(createCalls(fake).length, 1, "the configured model must not be duplicated");
     assert.equal(downloads, 0);
+    assert.deepEqual(updates, [
+        { phase: "checking" },
+        { phase: "creating" },
+        { phase: "ready", percent: 100 },
+        { phase: "checking" },
+        { phase: "ready", percent: 100 },
+    ]);
 });
 
 test("installSimulator does not download a catalog model without approval and gives recovery guidance", async t => {
@@ -330,6 +342,8 @@ test("installSimulator downloads once and rechecks runtimes before creating", as
     const fake = harness({ runtimes: [runtime("17.0", { available: false })] });
     const controller = new AbortController();
     const events = [];
+    const updates = [];
+    const progress = update => updates.push(update);
     let runtimeLists = 0;
     let downloads = 0;
     const run = async (args, options) => {
@@ -347,10 +361,11 @@ test("installSimulator downloads once and rechecks runtimes before creating", as
         idFile,
         run,
         signal: controller.signal,
-        downloadRuntime: async ({ signal }) => {
+        progress,
+        downloadRuntime: async options => {
             downloads += 1;
             events.push("download");
-            assert.equal(signal, controller.signal);
+            assert.deepEqual(options, { signal: controller.signal, progress });
             fake.state.runtimes = [latest];
         },
     });
@@ -360,6 +375,13 @@ test("installSimulator downloads once and rechecks runtimes before creating", as
     assert.equal(downloads, 1);
     assert.equal(runtimeLists, 2);
     assert.deepEqual(events, ["runtimes:1", "download", "runtimes:2", "create"]);
+    assert.deepEqual(updates, [
+        { phase: "checking" },
+        { phase: "downloading" },
+        { phase: "checking" },
+        { phase: "creating" },
+        { phase: "ready", percent: 100 },
+    ]);
     assert.deepEqual(createCalls(fake)[0].args, ["create", deviceName, type, latest.identifier]);
 });
 
@@ -406,6 +428,7 @@ test("installSimulator refreshes a catalog model with zero runtimes after one ap
 test("installSimulator reuses an existing Device Lab device of the requested model", async t => {
     const idFile = await scratch(t);
     const fake = harness({ devices: [device()], runtimes: [runtime("17.0")] });
+    const updates = [];
     let downloads = 0;
 
     const existing = await installSimulator({
@@ -413,6 +436,7 @@ test("installSimulator reuses an existing Device Lab device of the requested mod
         idFile,
         run: fake.run,
         downloadRuntime: async () => { downloads += 1; },
+        progress: update => updates.push(update),
     });
 
     assert.equal(existing.created, false);
@@ -422,4 +446,59 @@ test("installSimulator reuses an existing Device Lab device of the requested mod
     assert.equal(createCalls(fake).length, 0, "an existing Device Lab device must not be duplicated");
     assert.equal(downloads, 0);
     assert.equal(await readFile(idFile, "utf8"), `${udid}\n`);
+    assert.deepEqual(updates, [
+        { phase: "checking" },
+        { phase: "ready", percent: 100 },
+    ]);
+});
+
+test("installSimulator streams runtime download output through progress", async t => {
+    const idFile = await scratch(t);
+    const latest = runtime("17.1");
+    const fake = harness({ runtimes: [runtime("17.0", { available: false })] });
+    const updates = [];
+    const calls = [];
+    const originalExecFile = childProcess.execFile;
+    childProcess.execFile = (file, args, options, callback) => {
+        calls.push({ file, args, options });
+        const child = { stdout: new EventEmitter(), stderr: new EventEmitter() };
+        setImmediate(() => {
+            fake.state.runtimes = [latest];
+            child.stdout.emit("data", "Down");
+            child.stdout.emit("data", "loading 12.5%\rInstalling 100%\n");
+            child.stderr.emit("data", "Preparing");
+            callback(null, "", "");
+        });
+        return child;
+    };
+    syncBuiltinESMExports();
+    t.after(() => {
+        childProcess.execFile = originalExecFile;
+        syncBuiltinESMExports();
+    });
+
+    const created = await installSimulator({
+        deviceType: type,
+        download: true,
+        idFile,
+        run: fake.run,
+        progress: update => updates.push(update),
+    });
+
+    assert.equal(created.created, true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].file, "/usr/bin/xcodebuild");
+    assert.deepEqual(calls[0].args, ["-downloadPlatform", "iOS"]);
+    assert.equal(calls[0].options.timeout, 30 * 60 * 1000);
+    assert.equal(calls[0].options.maxBuffer, 32 * 1024 * 1024);
+    assert.deepEqual(updates, [
+        { phase: "checking" },
+        { phase: "downloading" },
+        { phase: "downloading", detail: "Downloading 12.5%", percent: 12.5 },
+        { phase: "downloading", detail: "Installing 100%", percent: 100 },
+        { phase: "downloading", detail: "Preparing" },
+        { phase: "checking" },
+        { phase: "creating" },
+        { phase: "ready", percent: 100 },
+    ]);
 });

@@ -1,20 +1,27 @@
 import { execFile } from "node:child_process";
 import { readFile, writeFile } from "node:fs/promises";
+import { progressStream } from "./progress.js";
 
 const defaultIdFile = process.env.DEVICE_LAB_SIMULATOR_ID_FILE || new URL(".simulator-id", import.meta.url);
 const defaultDeviceType = "com.apple.CoreSimulator.SimDeviceType.iPhone-13-mini";
 const maximum = 32 * 1024 * 1024;
 const udidPattern = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
-function execute(file, args, { timeout = 20000, signal, label = file } = {}) {
+function execute(file, args, { timeout = 20000, signal, label = file, progress, phase = "downloading" } = {}) {
     return new Promise((resolve, reject) => {
-        execFile(file, args, { timeout, maxBuffer: maximum, encoding: "utf8", signal }, (error, stdout, stderr) => {
+        const stream = progress ? progressStream(progress, phase) : null;
+        const child = execFile(file, args, { timeout, maxBuffer: maximum, encoding: "utf8", signal }, (error, stdout, stderr) => {
+            stream?.end();
             if (!error) return resolve(stdout);
             if (signal?.aborted)
                 return reject(signal.reason instanceof Error ? signal.reason : Error("Simulator setup cancelled."));
             const detail = String(stderr).trim().split("\n")[0] || error.message;
             reject(Error(`${label} failed: ${detail}`));
         });
+        if (stream) {
+            child.stdout?.on("data", chunk => stream.push(chunk));
+            child.stderr?.on("data", chunk => stream.push(chunk));
+        }
     });
 }
 
@@ -24,7 +31,7 @@ const simctl = (args, options = {}) => execute(xcrun, ["simctl", ...args], {
 });
 
 const downloadIOSRuntime = (options = {}) => execute("/usr/bin/xcodebuild", ["-downloadPlatform", "iOS"], {
-    timeout: 30 * 60 * 1000, ...options, label: "iOS runtime download",
+    timeout: 30 * 60 * 1000, ...options, label: "iOS runtime download", phase: "downloading",
 });
 
 async function configuredId(idFile) {
@@ -126,22 +133,30 @@ export async function installSimulator({
     run = simctl,
     downloadRuntime = downloadIOSRuntime,
     signal,
+    progress = () => {},
 } = {}) {
     if (typeof deviceType !== "string" || !deviceType.startsWith("com.apple.CoreSimulator.SimDeviceType."))
         throw Error("Invalid Simulator device type.");
     if (typeof download !== "boolean") throw Error("Simulator download approval must be a boolean.");
+    progress({ phase: "checking" });
     let state = await readState(idFile, run, signal);
     const configured = state.devices.find(item => item.udid.toUpperCase() === state.configured);
-    if (configured?.deviceTypeIdentifier === deviceType) return { ...configured, created: false };
+    if (configured?.deviceTypeIdentifier === deviceType) {
+        progress({ phase: "ready", percent: 100 });
+        return { ...configured, created: false };
+    }
     const existing = state.devices.find(item => item.name.startsWith("Device Lab — ") && item.deviceTypeIdentifier === deviceType);
     if (existing) {
         await writeConfigured(idFile, existing.udid);
+        progress({ phase: "ready", percent: 100 });
         return { ...existing, created: false };
     }
     let type = state.deviceTypes.find(item => item.identifier === deviceType);
     let runtime = compatibleRuntimes(state, deviceType)[0];
     if ((!type || !runtime) && download) {
-        await downloadRuntime({ signal });
+        progress({ phase: "downloading" });
+        await downloadRuntime({ signal, progress });
+        progress({ phase: "checking" });
         state = await readState(idFile, run, signal);
         type = state.deviceTypes.find(item => item.identifier === deviceType);
         runtime = compatibleRuntimes(state, deviceType)[0];
@@ -149,10 +164,12 @@ export async function installSimulator({
     if (!type) throw Error("Unknown iOS Simulator model. List the available models and choose one.");
     const name = `Device Lab — ${type.name}`;
     if (!runtime) throw Error(`No compatible iOS runtime is available for ${type.name}. Approve the iOS runtime download in Device Lab or ask the agent to install it. Device emulation needs no iOS download.`);
+    progress({ phase: "creating" });
     const output = await run(["create", name, deviceType, runtime.identifier], { signal, timeout: 60000 });
     const udid = output.trim();
     if (!udidPattern.test(udid)) throw Error("simctl create returned an invalid Simulator UDID.");
     await writeConfigured(idFile, udid);
+    progress({ phase: "ready", percent: 100 });
     return {
         udid: udid.toUpperCase(), name, state: "Shutdown", deviceTypeIdentifier: deviceType,
         runtimeIdentifier: runtime.identifier, runtimeName: runtime.name, created: true,

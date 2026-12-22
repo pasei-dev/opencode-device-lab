@@ -56,6 +56,7 @@ function createHarness(options = {}) {
     const spawned = [];
     const opened = [];
     const closed = [];
+    const closedPanels = [];
     const toasts = [];
     let panel;
     let command;
@@ -114,7 +115,10 @@ function createHarness(options = {}) {
             Message: { Connect(callback) { messageHandler = callback; } },
             Changed: { Connect(callback) { embedChangeHandler = callback; } },
         },
-        Layout: { OpenPanel: (id, props) => { opened.push({ id, props }); } },
+        Layout: {
+            OpenPanel: (id, props) => { opened.push({ id, props }); },
+            ClosePanel: (id, props) => { closedPanels.push({ id, props }); },
+        },
         Process: {
             Spawn(settings) {
                 spawnCalls.push(settings);
@@ -261,6 +265,7 @@ function createHarness(options = {}) {
         spawned,
         opened,
         closed,
+        closedPanels,
         toasts,
         panel,
         command,
@@ -1065,4 +1070,469 @@ test("iOS setup selects a model, confirms the runtime cost, and polls installati
     assert.equal(control(h.render(), "device-lab-setup-ios").text, "Set up iOS");
     assert.ok(h.toasts.some(toast => toast.kind === "info" && /iPhone 16 Pro is ready/.test(toast.message)));
     assert.equal(h.method("installBrowser").length, 0);
+});
+
+test("native status without a panel reports an empty idle snapshot without RPC", async () => {
+    const h = createHarness();
+    const result = plain(await h.callTool("device_lab_action", { action: "status" }));
+
+    assert.equal(result.sessionId, sessionId);
+    assert.equal(result.action, "status");
+    assert.equal(result.result.config, null);
+    assert.equal(result.result.ready, false);
+    assert.equal(result.result.live, false);
+    assert.equal(result.result.pending, false);
+    assert.equal(result.result.installing, false);
+    assert.equal(result.result.browserInstalling, false);
+    assert.equal(result.result.browserInstalled, null);
+    assert.equal(result.result.browserJob, null);
+    assert.equal(result.result.simulatorJob, null);
+    assert.deepEqual(result.result.simulators, []);
+    assert.deepEqual(result.result.deviceTypes, []);
+    assert.equal(h.calls.length, 0);
+    assert.equal(h.opened.length, 0);
+});
+
+test("native setup validation rejects missing approval, invalid iOS arguments, and wrong modes without setup RPC", async () => {
+    const h = createHarness({
+        responses: {
+            simulators: () => ({
+                devices: [],
+                deviceTypes: [{ identifier: iosDeviceType, name: "iPhone 16 Pro" }],
+                configured: "",
+            }),
+        },
+    });
+    await h.focus();
+    h.calls.length = 0;
+
+    await assert.rejects(h.callTool("device_lab_action", { action: "setup_chromium" }),
+        /Explicit Chromium download approval/);
+    await assert.rejects(h.callTool("device_lab_action", { action: "setup_chromium", download: false }),
+        /Explicit Chromium download approval/);
+    await assert.rejects(h.callTool("device_lab_action", {
+        action: "setup_ios", deviceType: iosDeviceType, download: true,
+    }), /Switch to Apple Simulator mode/);
+    assert.equal(h.calls.length, 0);
+
+    const mode = plain(await h.callTool("device_lab_action", {
+        action: "configure", setting: "mode", value: "ios",
+    }));
+    assert.equal(mode.result.config.mode, "ios");
+    await h.flush();
+    h.calls.length = 0;
+
+    await assert.rejects(h.callTool("device_lab_action", { action: "setup_chromium", download: true }),
+        /Switch to Device emulation/);
+    await assert.rejects(h.callTool("device_lab_action", {
+        action: "setup_ios", deviceType: "iPhone-16-Pro", download: true,
+    }), /Apple deviceType identifier/);
+    await assert.rejects(h.callTool("device_lab_action", {
+        action: "setup_ios", deviceType: iosDeviceType,
+    }), /explicit download boolean/);
+    await assert.rejects(h.callTool("device_lab_action", {
+        action: "setup_ios", deviceType: iosDeviceType, download: "true",
+    }), /explicit download boolean/);
+
+    assert.equal(h.calls.length, 0, "rejected setup actions perform no RPC");
+    assert.equal(h.confirmations.length, 0);
+    assert.equal(h.selections.length, 0);
+});
+
+test("native configure validates settings, changes bare and mode, and selects a Simulator by RPC", async () => {
+    const configured = { udid: "UDID-CONFIGURED", name: "Configured Simulator" };
+    const selected = { udid: "UDID-SELECTED", name: "Selected Simulator" };
+    const selection = deferred();
+    const h = createHarness({
+        responses: {
+            simulators: () => ({
+                devices: [configured, selected],
+                deviceTypes: [{ identifier: iosDeviceType, name: "iPhone 16 Pro" }],
+                configured: configured.udid,
+            }),
+            selectSimulator: () => selection.promise,
+        },
+    });
+    await h.focus();
+    h.calls.length = 0;
+
+    await assert.rejects(h.callTool("device_lab_action", {
+        action: "configure", setting: "unknown", value: true,
+    }), /Unknown Device Lab setting/);
+    await assert.rejects(h.callTool("device_lab_action", {
+        action: "configure", setting: "bare", value: "yes",
+    }), /Invalid bare setting/);
+    await assert.rejects(h.callTool("device_lab_action", {
+        action: "configure", setting: "mode", value: "android",
+    }), /Invalid mode setting/);
+    await assert.rejects(h.callTool("device_lab_action", {
+        action: "configure", setting: "simulator", value: selected.udid,
+    }), /Switch to Apple Simulator mode/);
+    assert.equal(h.calls.length, 0, "invalid configuration performs no RPC");
+
+    for (const [setting, value] of [
+        ["bare", true], ["device", "se"], ["cpu", 4], ["network", "4g"], ["landscape", true],
+    ]) {
+        const result = plain(await h.callTool("device_lab_action", {
+            action: "configure", setting, value,
+        }));
+        assert.equal(result.result.config[setting], value);
+    }
+    assert.equal(h.messages.length, 0, "configuring an unready panel does not start a preview");
+
+    const mode = plain(await h.callTool("device_lab_action", {
+        action: "configure", setting: "mode", value: "ios",
+    }));
+    assert.equal(mode.result.config.mode, "ios");
+    assert.equal(mode.result.config.device, "mini");
+    assert.equal(mode.result.config.cpu, 1);
+    assert.equal(mode.result.config.network, "native");
+    assert.equal(mode.result.config.landscape, false);
+    assert.equal(mode.result.config.bare, true);
+    await h.flush();
+    assert.equal(h.method("simulators").length, 1);
+
+    await assert.rejects(h.callTool("device_lab_action", {
+        action: "configure", setting: "simulator", value: "x".repeat(37),
+    }), /Invalid simulator setting/);
+    const changed = plain(await h.callTool("device_lab_action", {
+        action: "configure", setting: "simulator", value: selected.udid,
+    }));
+    assert.equal(changed.result.config.simulator, selected.udid);
+    await h.flush();
+    const selections = h.method("selectSimulator");
+    assert.equal(selections.length, 1);
+    assert.deepEqual({ ...selections[0].input }, { udid: selected.udid });
+    selection.resolve({});
+    await h.flush();
+    assert.equal(h.messages.length, 0, "Simulator selection does not start an unready preview");
+    assert.equal(h.confirmations.length, 0);
+    assert.equal(h.selections.length, 0);
+});
+
+test("native close disposes the same embed and companion and closes its Layout panel", async () => {
+    const h = createHarness();
+    await h.focus();
+    assert.equal(h.embeds.length, 1);
+
+    const result = plain(await h.callTool("device_lab_action", { action: "close" }));
+    await h.flush();
+    assert.deepEqual(result, { sessionId, action: "close", result: { closed: true } });
+    assert.deepEqual(h.closed, ["embed-1"]);
+    assert.deepEqual(plain(h.closedPanels), [{ id: "simulation", props: { sessionId } }]);
+    const stops = h.method("companionStop");
+    assert.equal(stops.length, 1);
+    assert.deepEqual({ ...stops[0].input }, { sessionId });
+
+    const status = plain(await h.callTool("device_lab_action", { action: "status" }));
+    assert.equal(status.result.config, null);
+    assert.ok(find(node => node.name === "text" && node.args[0] === "Connecting…", h.render()));
+    assert.equal(h.closed.length, 1, "status does not close the embed again");
+    assert.equal(h.closedPanels.length, 1, "status does not close the Layout panel again");
+});
+
+test("screenshot actions return an MCP PNG with metadata in text", async () => {
+    const h = createHarness();
+    await openAgentPanel(h);
+    const pending = h.callTool("device_lab_action", { action: "screenshot" });
+    const message = h.messages.find(item => item.message.action === "screenshot");
+    assert.ok(message, "screenshot reached the visible embed");
+    h.emitEmbed({ requestId: message.message.requestId, result: {
+        image: "cG5nLWZpeHR1cmU=", filename: "device-lab.png", width: 390, height: 844,
+    } });
+
+    const result = await pending;
+    assert.deepEqual(Object.keys(result).sort(), ["image", "mimeType", "text"]);
+    assert.equal(result.image, "cG5nLWZpeHR1cmU=");
+    assert.equal(result.mimeType, "image/png");
+    assert.deepEqual(JSON.parse(result.text), {
+        sessionId, action: "screenshot", filename: "device-lab.png", width: 390, height: 844,
+    });
+});
+
+test("MCP Chromium setup returns before its RPC, renders progress, and polls to ready", async () => {
+    const start = deferred();
+    let polls = 0;
+    const h = createHarness({
+        responses: {
+            agentInstallBrowser: () => start.promise,
+            browserInstall: () => ++polls === 1 ? {
+                id: "browser-job",
+                state: "running",
+                progress: { phase: "downloading", percent: 73, detail: "73%" },
+            } : {
+                id: "browser-job",
+                state: "ready",
+                browser: { installed: true },
+            },
+        },
+    });
+    await h.focus();
+    h.calls.length = 0;
+
+    const pending = h.callTool("device_lab_action", { action: "setup_chromium", download: true });
+    let setupState = "pending";
+    pending.then(() => { setupState = "fulfilled"; }, () => { setupState = "rejected"; });
+    await h.flush();
+    assert.equal(setupState, "fulfilled", "setup returns while agentInstallBrowser is pending");
+    const initial = plain(await pending);
+    assert.equal(initial.result.browserInstalling, true);
+    assert.equal(initial.result.browserJob.progress.phase, "waiting-approval");
+    const setupTask = h.spawned.at(-1);
+    assert.equal(setupTask.state, "pending");
+
+    const installs = h.method("agentInstallBrowser");
+    assert.equal(installs.length, 1);
+    assert.deepEqual({ ...installs[0].input }, { sessionId, download: true });
+    assert.equal(installs[0].options.server, "local");
+    assert.equal(h.method("installBrowser").length, 0);
+    assert.equal(h.confirmations.length, 0);
+    assert.equal(h.selections.length, 0);
+
+    start.resolve({
+        id: "browser-job",
+        state: "running",
+        progress: { phase: "downloading", percent: 42, detail: "42%" },
+    });
+    await h.flush();
+    assert.equal(h.waits.length, 1);
+    let status = plain(await h.callTool("device_lab_action", { action: "status" }));
+    assert.equal(status.result.browserInstalling, true);
+    assert.equal(status.result.browserJob.id, "browser-job");
+    assert.deepEqual(status.result.browserJob.progress, { phase: "downloading", percent: 42, detail: "42%" });
+    let tree = h.render();
+    let bar = find(node => node.name === "progressBar"
+        && node.args[0]?.label === "Chromium download progress", tree)?.args[0];
+    assert.equal(bar.value, 42);
+    assert.equal(bar.max, 100);
+    assert.ok(find(node => node.name === "text" && node.args[0] === "Chromium · Downloading · 42%", tree));
+    assert.ok(find(node => node.name === "text" && node.args[0] === "42%", tree));
+
+    await h.releaseWait(0);
+    assert.equal(h.method("browserInstall").length, 1);
+    assert.equal(h.waits.length, 2);
+    status = plain(await h.callTool("device_lab_action", { action: "status" }));
+    assert.equal(status.result.browserJob.progress.percent, 73);
+    tree = h.render();
+    bar = find(node => node.name === "progressBar"
+        && node.args[0]?.label === "Chromium download progress", tree)?.args[0];
+    assert.equal(bar.value, 73);
+    assert.ok(find(node => node.name === "text" && node.args[0] === "Chromium · Downloading · 73%", tree));
+
+    await h.releaseWait(1);
+    await setupTask.promise;
+    assert.equal(h.method("browserInstall").length, 2);
+    assert.deepEqual({ ...h.method("browserInstall")[0].input }, { id: "browser-job" });
+    status = plain(await h.callTool("device_lab_action", { action: "status" }));
+    assert.equal(status.result.browserInstalling, false);
+    assert.equal(status.result.browserCancelling, false);
+    assert.equal(status.result.browserInstalled, true);
+    assert.equal(status.result.browserJob.state, "ready");
+    assert.equal(find(node => node.name === "progressBar"
+        && node.args[0]?.label === "Chromium download progress", h.render()), undefined);
+    assert.ok(h.toasts.some(toast => toast.kind === "info" && /Chromium is ready/.test(toast.message)));
+    assert.equal(h.messages.length, 0, "setup does not start a preview on an unready panel");
+});
+
+test("MCP Chromium cancellation reports cancelling and cancelled status and stops polling", async () => {
+    const cancellation = deferred();
+    const h = createHarness({
+        responses: {
+            agentInstallBrowser: () => ({
+                id: "browser-job",
+                state: "running",
+                progress: { phase: "downloading", percent: 42, detail: "42%" },
+            }),
+            browserInstall: () => ({ id: "browser-job", state: "ready", browser: { installed: true } }),
+            cancelBrowserInstall: () => cancellation.promise,
+        },
+    });
+    await h.focus();
+    await h.callTool("device_lab_action", { action: "setup_chromium", download: true });
+    await h.flush();
+    const setupTask = h.spawned.at(-1);
+    assert.equal(h.waits.length, 1);
+
+    const cancelling = h.callTool("device_lab_action", { action: "cancel_chromium_setup" });
+    let cancelState = "pending";
+    cancelling.then(() => { cancelState = "fulfilled"; }, () => { cancelState = "rejected"; });
+    await h.flush();
+    assert.equal(cancelState, "pending", "cancellation waits for its RPC");
+    let status = plain(await h.callTool("device_lab_action", { action: "status" }));
+    assert.equal(status.result.browserInstalling, true);
+    assert.equal(status.result.browserCancelling, true);
+    assert.equal(status.result.browserJob.progress.phase, "cancelling");
+    const tree = h.render();
+    const bar = find(node => node.name === "progressBar"
+        && node.args[0]?.label === "Chromium download progress", tree)?.args[0];
+    assert.equal(bar.value, 42);
+    assert.ok(find(node => node.name === "text" && node.args[0] === "Chromium · Cancelling · 42%", tree));
+    assert.ok(find(node => node.name === "text" && node.args[0] === "Cancelling…", tree));
+    assert.deepEqual({ ...h.method("cancelBrowserInstall")[0].input }, { id: "browser-job" });
+
+    cancellation.resolve({});
+    const result = plain(await cancelling);
+    assert.equal(result.result.browserInstalling, false);
+    assert.equal(result.result.browserCancelling, false);
+    assert.equal(result.result.browserJob.state, "error");
+    assert.equal(result.result.browserJob.error, "Chromium setup cancelled.");
+    assert.equal(result.result.browserJob.progress.phase, "cancelled");
+    await h.releaseWait(0);
+    await setupTask.promise;
+    assert.equal(h.method("browserInstall").length, 0, "the released wait cannot poll a cancelled job");
+    status = plain(await h.callTool("device_lab_action", { action: "status" }));
+    assert.equal(status.result.browserJob.progress.phase, "cancelled");
+    assert.equal(h.confirmations.length, 0);
+    assert.equal(h.selections.length, 0);
+});
+
+test("MCP iOS setup honors explicit download booleans, renders progress, and selects the ready device", async () => {
+    for (const download of [true, false]) {
+        const start = deferred();
+        const device = { udid: `UDID-IOS-${download}`, name: `iPhone ${download}` };
+        const type = { identifier: iosDeviceType, name: "iPhone 16 Pro" };
+        let installed = false;
+        const h = createHarness({
+            responses: {
+                simulators: () => ({
+                    devices: installed ? [device] : [],
+                    deviceTypes: [type],
+                    configured: installed ? device.udid : "",
+                }),
+                agentInstallSimulator: () => start.promise,
+                simulatorInstall: () => {
+                    installed = true;
+                    return { id: "ios-job", state: "ready", device };
+                },
+            },
+        });
+        await h.focus();
+        await h.callTool("device_lab_action", {
+            action: "configure", setting: "mode", value: "ios",
+        });
+        await h.flush();
+        h.calls.length = 0;
+
+        const pending = h.callTool("device_lab_action", {
+            action: "setup_ios", deviceType: iosDeviceType, download,
+        });
+        let setupState = "pending";
+        pending.then(() => { setupState = "fulfilled"; }, () => { setupState = "rejected"; });
+        await h.flush();
+        assert.equal(setupState, "fulfilled", `download=${download} returns while its RPC is pending`);
+        const initial = plain(await pending);
+        assert.equal(initial.result.installing, true);
+        assert.equal(initial.result.simulatorJob.state, "running");
+        const setupTask = h.spawned.at(-1);
+        assert.equal(setupTask.state, "pending");
+
+        const installs = h.method("agentInstallSimulator");
+        assert.equal(installs.length, 1);
+        assert.deepEqual({ ...installs[0].input }, { sessionId, deviceType: iosDeviceType, download });
+        assert.equal(installs[0].options.server, "local");
+        assert.equal(h.method("installSimulator").length, 0);
+        assert.equal(h.confirmations.length, 0, `download=${download} needs no confirmation dialog`);
+        assert.equal(h.selections.length, 0, `download=${download} needs no model dialog`);
+
+        const phase = download ? "downloading" : "creating";
+        const detail = download ? "42%" : "Creating Simulator";
+        start.resolve({
+            id: "ios-job",
+            state: "running",
+            progress: { phase, percent: 42, detail },
+        });
+        await h.flush();
+        assert.equal(h.waits.length, 1);
+        let status = plain(await h.callTool("device_lab_action", { action: "status" }));
+        assert.equal(status.result.installing, true);
+        assert.equal(status.result.simulatorJob.id, "ios-job");
+        assert.deepEqual(status.result.simulatorJob.progress, { phase, percent: 42, detail });
+        const tree = h.render();
+        const bar = find(node => node.name === "progressBar"
+            && node.args[0]?.label === "iOS download progress", tree)?.args[0];
+        assert.equal(bar.value, 42);
+        assert.equal(bar.max, 100);
+        const label = download ? "Downloading" : "Creating Simulator";
+        assert.ok(find(node => node.name === "text" && node.args[0] === `iOS · ${label} · 42%`, tree));
+        assert.ok(find(node => node.name === "text" && node.args[0] === detail, tree));
+
+        await h.releaseWait(0);
+        await setupTask.promise;
+        assert.equal(h.method("simulatorInstall").length, 1);
+        assert.deepEqual({ ...h.method("simulatorInstall")[0].input }, { id: "ios-job" });
+        status = plain(await h.callTool("device_lab_action", { action: "status" }));
+        assert.equal(status.result.installing, false);
+        assert.equal(status.result.installCancelling, false);
+        assert.equal(status.result.simulatorJob.state, "ready");
+        assert.equal(status.result.config.mode, "ios");
+        assert.equal(status.result.config.simulator, device.udid, `download=${download} selects the ready device`);
+        assert.deepEqual(status.result.simulators, [device]);
+        assert.ok(h.toasts.some(toast => toast.kind === "info" && toast.message === `${device.name} is ready.`));
+        assert.equal(h.messages.length, 0, `download=${download} does not start an unready preview`);
+    }
+});
+
+test("MCP iOS cancellation reports progress status and prevents a stale ready device selection", async () => {
+    const cancellation = deferred();
+    const device = { udid: "UDID-STALE", name: "Stale Simulator" };
+    const h = createHarness({
+        responses: {
+            simulators: () => ({
+                devices: [],
+                deviceTypes: [{ identifier: iosDeviceType, name: "iPhone 16 Pro" }],
+                configured: "",
+            }),
+            agentInstallSimulator: () => ({
+                id: "ios-job",
+                state: "running",
+                progress: { phase: "creating", percent: 42, detail: "Creating Simulator" },
+            }),
+            simulatorInstall: () => ({ id: "ios-job", state: "ready", device }),
+            cancelSimulatorInstall: () => cancellation.promise,
+        },
+    });
+    await h.focus();
+    await h.callTool("device_lab_action", {
+        action: "configure", setting: "mode", value: "ios",
+    });
+    await h.flush();
+    await h.callTool("device_lab_action", {
+        action: "setup_ios", deviceType: iosDeviceType, download: false,
+    });
+    await h.flush();
+    const setupTask = h.spawned.at(-1);
+    assert.equal(h.waits.length, 1);
+
+    const cancelling = h.callTool("device_lab_action", { action: "cancel_ios_setup" });
+    let cancelState = "pending";
+    cancelling.then(() => { cancelState = "fulfilled"; }, () => { cancelState = "rejected"; });
+    await h.flush();
+    assert.equal(cancelState, "pending", "cancellation waits for its RPC");
+    let status = plain(await h.callTool("device_lab_action", { action: "status" }));
+    assert.equal(status.result.installing, true);
+    assert.equal(status.result.installCancelling, true);
+    assert.equal(status.result.simulatorJob.progress.phase, "cancelling");
+    const tree = h.render();
+    const bar = find(node => node.name === "progressBar"
+        && node.args[0]?.label === "iOS download progress", tree)?.args[0];
+    assert.equal(bar.value, 42);
+    assert.ok(find(node => node.name === "text" && node.args[0] === "iOS · Cancelling · 42%", tree));
+    assert.ok(find(node => node.name === "text" && node.args[0] === "Cancelling…", tree));
+    assert.deepEqual({ ...h.method("cancelSimulatorInstall")[0].input }, { id: "ios-job" });
+
+    cancellation.resolve({});
+    const result = plain(await cancelling);
+    assert.equal(result.result.installing, false);
+    assert.equal(result.result.installCancelling, false);
+    assert.equal(result.result.simulatorJob.state, "error");
+    assert.equal(result.result.simulatorJob.error, "iOS setup cancelled.");
+    assert.equal(result.result.simulatorJob.progress.phase, "cancelled");
+    await h.releaseWait(0);
+    await setupTask.promise;
+    assert.equal(h.method("simulatorInstall").length, 0, "the released wait cannot poll a cancelled job");
+    status = plain(await h.callTool("device_lab_action", { action: "status" }));
+    assert.equal(status.result.simulatorJob.progress.phase, "cancelled");
+    assert.equal(status.result.config.simulator, "", "a stale ready result cannot select its device");
+    assert.equal(h.confirmations.length, 0);
+    assert.equal(h.selections.length, 0);
 });

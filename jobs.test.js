@@ -7,6 +7,7 @@ import {
     stopSimulatorInstalls,
     waitForSimulatorInstall,
 } from "./jobs.js";
+import { progressStream } from "./progress.js";
 
 const udid = "123e4567-e89b-42d3-a456-426614174000";
 const type = "com.apple.CoreSimulator.SimDeviceType.iPhone-15-Pro";
@@ -48,17 +49,21 @@ test("start returns a running job and wait resolves its device", async t => {
 
     assert.equal(job.state, "running");
     assert.match(job.id, /^[0-9a-f-]{36}$/);
-    assert.deepEqual(Object.keys(job).sort(), ["id", "state"]);
+    assert.deepEqual(Object.keys(job).sort(), ["id", "progress", "state"]);
+    assert.deepEqual(job.progress, { phase: "starting" });
     assert.equal(input.deviceType, type);
     assert.ok(input.signal instanceof AbortSignal);
     assert.equal(input.signal.aborted, false);
+    assert.equal(typeof input.progress, "function");
     assert.equal("install" in input, false);
 
     const waiting = within(waitForSimulatorInstall(job.id, { interval: 1 }), "ready wait");
     pending.resolve(device);
 
     assert.deepEqual(await waiting, device);
-    assert.deepEqual(simulatorInstall(job.id), { id: job.id, state: "ready", device });
+    assert.deepEqual(simulatorInstall(job.id), {
+        id: job.id, state: "ready", progress: { phase: "ready", percent: 100 }, device,
+    });
 });
 
 test("wait propagates fake install errors", async t => {
@@ -74,6 +79,7 @@ test("wait propagates fake install errors", async t => {
     assert.deepEqual(simulatorInstall(job.id), {
         id: job.id,
         state: "error",
+        progress: { phase: "error", detail: "fake install failed" },
         error: "fake install failed",
     });
 });
@@ -180,4 +186,38 @@ test("unknown job IDs reject", async () => {
             return true;
         });
     }
+});
+
+test("installer progress is visible in job views and ready is complete", async t => {
+    t.after(() => stopSimulatorInstalls());
+    const pending = deferred();
+    let report;
+    const job = startSimulatorInstall({
+        install: options => {
+            report = options.progress;
+            return pending.promise;
+        },
+    });
+
+    report({ phase: "downloading", percent: 42, detail: "42%" });
+    assert.deepEqual(simulatorInstall(job.id).progress, {
+        phase: "downloading", percent: 42, detail: "42%",
+    });
+    pending.resolve(device);
+    await Promise.resolve();
+    assert.deepEqual(simulatorInstall(job.id).progress, { phase: "ready", percent: 100 });
+});
+
+test("progress streams parse partial lines, carriage returns, and percentages", () => {
+    const updates = [];
+    const stream = progressStream(update => updates.push(update));
+    stream.push("Down");
+    stream.push("loading 12.5%\rInstalling 100%\nPreparing");
+    stream.end();
+
+    assert.deepEqual(updates, [
+        { phase: "downloading", detail: "Downloading 12.5%", percent: 12.5 },
+        { phase: "downloading", detail: "Installing 100%", percent: 100 },
+        { phase: "downloading", detail: "Preparing" },
+    ]);
 });

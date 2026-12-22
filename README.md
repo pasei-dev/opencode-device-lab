@@ -49,7 +49,7 @@ The panel supports navigation, tap, text, keys, scrolling, and PNG captures. Liv
 
 ### Agent-controlled panel
 
-With the session open in OpenCode Desktop, the agent can call `rune_device_lab_open` with a `url`. It opens the same transient Device Lab panel as the slash command and answers after the first frame is visible. It then calls `rune_device_lab_action` to drive that visible preview; no separate headless browser or simulated typing is involved.
+With the session open in OpenCode Desktop, the agent can call `rune_device_lab_open` with a `url`. It opens the same transient Device Lab panel as the slash command and answers after the first frame is visible. It then calls `rune_device_lab_action` to drive that visible preview and its native controls; no separate headless browser or simulated typing is involved.
 
 ```json
 {"url":"https://example.com","mode":"emulate","device":"mini"}
@@ -59,15 +59,25 @@ With the session open in OpenCode Desktop, the agent can call `rune_device_lab_o
 {"action":"frame","image":false}
 ```
 
-Actions include `frame`, `tap`, `text`, `key`, `scroll`, `back`, `forward`, `reload`, `benchmark`, `screenshot`, and `show`. Frame results omit base64 image data by default; `image: true` returns an MCP image. Calls answer within 25 seconds so a slow page can be retried after the panel finishes. The session must be open in Desktop; subagent calls target its open ancestor or sibling session.
+Preview actions include `frame`, `tap`, `text`, `key`, `scroll`, `back`, `forward`, `reload`, `benchmark`, `screenshot`, and `show`. Frame results omit base64 image data by default; `image: true` returns an MCP image with metrics and navigation metadata. `screenshot` returns a PNG over MCP with its dimensions, URL, generation, mode, and Downloads filename, while preserving the Downloads copy. Preview calls answer within 25 seconds so a slow page can be retried after the panel finishes. The session must be open in Desktop; subagent calls target its open ancestor or sibling session.
 
-These tools never download Chromium or an iOS runtime. Apple Simulator mode uses the configured Device Lab UDID when `simulator` is omitted or empty; an explicit UDID selects that installed device. Downloads still require the separate setup flows below.
+Native actions control the same pane:
+
+| Action | Purpose |
+| --- | --- |
+| `status` | Read panel configuration, readiness, metrics, Simulator inventory, and download job progress. |
+| `configure` | Change `mode`, `device`, `cpu`, `network`, `landscape`, `bare`, or `simulator` with `setting` and `value`. |
+| `setup_chromium` / `cancel_chromium_setup` | Start or cancel the visible panel’s Chromium job. |
+| `setup_ios` / `cancel_ios_setup` | Start or cancel the visible panel’s Simulator job with an Apple `deviceType` and explicit `download` boolean. |
+| `close` | Close the transient panel and clean up its embed and companion. |
+
+Setup calls return immediately because downloads can exceed the MCP limit. Mode and Simulator changes can also finish asynchronously. Poll `status` for the job state, phase, percentage when reported, installer detail, and final result. The native pane shows the same progress for both Chromium and iOS downloads. `setup_chromium` requires `download: true`; `setup_ios` requires an explicit boolean. A true download request also requires host permission, and the agent must ask you before requesting it. Opening and driving a preview never start a download.
+
+Apple Simulator mode uses the configured Device Lab UDID when `simulator` is omitted or empty; an explicit UDID selects that installed device.
 
 ## Optional real Safari
 
-Choose **Apple Simulator → Set up iOS**, select a model from Apple’s device-type catalog, and confirm. The catalog remains available when no runtime is installed. Device Lab creates and selects a Simulator with that model. If a compatible runtime is missing, Apple’s large iOS runtime downloads only after your confirmation. Installed Simulators appear in the panel’s Simulator selector.
-
-Agents can use the plugin’s `device_lab_simulators`, `device_lab_install_ios`, and `device_lab_select_ios` tools. The install tool accepts an Apple `deviceType` identifier and a `download` boolean. It must ask you before passing `download: true`.
+Choose **Apple Simulator → Set up iOS**, select a model from Apple’s device-type catalog, and confirm. The catalog remains available when no runtime is installed. Device Lab creates and selects a Simulator with that model. If a compatible runtime is missing, Apple’s large iOS runtime downloads only after your confirmation. Installed Simulators appear in the panel’s Simulator selector. Agents can perform the same flow with `configure` mode `ios`, `setup_ios`, and `status`, or use the plugin’s `device_lab_simulators`, `device_lab_install_ios`, and `device_lab_select_ios` tools. The server install tool accepts an Apple `deviceType` identifier and a `download` boolean. It must ask you before passing `download: true`.
 
 Safari input happens in Apple Simulator. Metrics, benchmarks, CPU throttling, and network throttling remain emulation-only. The OpenCode server and Desktop app must run on the same Mac for Simulator setup and capture.
 
