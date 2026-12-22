@@ -89,7 +89,6 @@ export async function openSafari(url, { udid: selected } = {}) {
     const { signal } = controller;
     cancellations.add(controller);
     let release;
-    let booted = false;
     let udid;
     let device;
     let width;
@@ -101,18 +100,10 @@ export async function openSafari(url, { udid: selected } = {}) {
         closePromise = (async () => {
             closed = true;
             try {
-                if (booted) {
-                    const device = await resolveSimulator({ udid }).catch(() => null);
-                    if (device?.state === "Booted")
-                        await simctl(["shutdown", udid], { timeout: 60000 });
-                }
+                await release?.();
             } finally {
-                try {
-                    await release?.();
-                } finally {
-                    cancellations.delete(controller);
-                    active = false;
-                }
+                cancellations.delete(controller);
+                active = false;
             }
         })();
         return closePromise;
@@ -134,11 +125,9 @@ export async function openSafari(url, { udid: selected } = {}) {
         if (device.state !== "Booted") {
             try {
                 await simctl(["boot", udid], { timeout: 60000, signal });
-                booted = true;
             } catch (error) {
                 const current = await resolveSimulator({ udid }).catch(() => null);
                 if (current?.state !== "Booted") throw error;
-                booted = true;
             }
         }
         await simctl(["bootstatus", udid, "-b"], { timeout: 180000, signal });
@@ -171,5 +160,6 @@ export async function openSafari(url, { udid: selected } = {}) {
         width,
         height,
         device,
+        udid,
     };
 }

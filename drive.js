@@ -5,6 +5,7 @@ import { chmod, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { shutdownSimulator } from "./simulator.js";
 import { nodeBin } from "./runtime.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -371,6 +372,7 @@ async function main(argv) {
         return 0;
     } finally {
         await stop(child);
+        if (plan?.mode === "ios") await shutdownSimulator().catch(() => {});
     }
 }
 

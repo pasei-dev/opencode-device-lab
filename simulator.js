@@ -120,6 +120,17 @@ export async function selectSimulator({ udid, idFile = defaultIdFile, run = simc
     return device;
 }
 
+// Keep a warm Simulator fast to reopen, then hand the memory back. Only a
+// booted Device Lab device is ours to shut down.
+export async function shutdownSimulator({ idFile = defaultIdFile, run = simctl, signal } = {}) {
+    const state = await readState(idFile, run, signal);
+    const configured = String(state.configured ?? "").toUpperCase();
+    const device = state.devices.find(item => item.udid.toUpperCase() === configured);
+    if (!device || device.state !== "Booted" || !device.name.startsWith("Device Lab — ")) return null;
+    await run(["shutdown", device.udid], { signal });
+    return device.udid;
+}
+
 function compatibleRuntimes(state, deviceType) {
     return state.runtimes.filter(runtime => runtime.isAvailable && runtime.identifier?.includes(".iOS-")
         && runtime.supportedDeviceTypes?.some(type => type.identifier === deviceType))

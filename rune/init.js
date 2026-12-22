@@ -84,14 +84,14 @@ module.exports = plugin.defineWindow((ctx) => {
         return false;
     }
 
-    function beginAgentRequest(sessionId, action) {
+    function beginAgentRequest(sessionId, action, timeout = 25) {
         if (disposed) throw Error("Device Lab is shutting down.");
         const requestId = `agent-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${++agentRequestSequence}`;
         const request = { sessionId, action, timer: undefined };
         request.response = new Promise((resolve, reject) => {
             Object.assign(request, { resolve, reject });
             agentRequests.set(requestId, request);
-            request.timer = task.delay(25, () => {
+            request.timer = task.delay(timeout, () => {
                 request.timer = undefined;
                 settleAgentRequest(requestId,
                     Error("Device Lab is still working. Retry after the visible panel finishes."));
@@ -145,6 +145,10 @@ module.exports = plugin.defineWindow((ctx) => {
                 const requestId = state.openRequestId || "";
                 state.openRequestId = "";
                 send(state, !!state.config.url, requestId);
+                // An explicit Simulator skips the mode-change inventory load,
+                // so the picker would offer only "Create Simulator…".
+                if (state.config.mode === "ios" && !state.simulators.length)
+                    task.spawn(() => refreshSimulators(state).catch(() => {}));
                 return;
             }
             if (message.notice) {
@@ -394,7 +398,9 @@ module.exports = plugin.defineWindow((ctx) => {
             || state?.installing || state?.installCancelling || state?.browserInstalling || state?.browserCancelling)
             throw Error("Wait for the current Device Lab run to finish before opening another address.");
         if (state && !state.ready && state.message) dispose(sessionId);
-        const request = beginAgentRequest(sessionId, "open");
+        // Booting the Simulator and starting Safari the first time outlasts a
+        // preview action; the panel keeps working after a longer wait.
+        const request = beginAgentRequest(sessionId, "open", config.mode === "ios" ? 120 : 25);
         try {
             openPanel(sessionId, config, request.requestId);
         } catch (error) {
@@ -639,7 +645,9 @@ module.exports = plugin.defineWindow((ctx) => {
         state.simulators = inventory.devices ?? [];
         state.deviceTypes = inventory.deviceTypes ?? [];
         const selected = state.config.simulator || "";
-        if (!state.simulators.some(device => device.udid.toUpperCase() === selected.toUpperCase())) {
+        // Only fill an empty choice. An explicit UDID that is missing must reach
+        // the run so the caller hears it is unavailable, not swap silently.
+        if (!selected) {
             const configured = state.simulators.find(device => device.udid.toUpperCase() === inventory.configured);
             state.config.simulator = configured?.udid ?? "";
         }

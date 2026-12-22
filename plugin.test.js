@@ -61,6 +61,8 @@ async function createHarness(overrides = {}, events = []) {
         start: async () => ({ origin }),
         stop: async () => {},
         stopAll: async () => {},
+        shutdown: async () => { events.push("shutdown"); },
+        idleShutdownMs: 0,
         ...overrides,
     };
     const ctx = {
@@ -533,6 +535,27 @@ test("companion RPC forwards session/signal and awaits stop", async t => {
     assert.equal(settled, false);
     stopping.resolve();
     assert.deepEqual(await stopped, {});
+});
+
+test("the last companion keeps the Simulator warm until its idle timer", async t => {
+    const shutdowns = [];
+    const harness = await createHarness({
+        shutdown: async () => { shutdowns.push("shutdown"); },
+        idleShutdownMs: 40,
+    });
+    const context = toolContext();
+
+    await harness.handlers.companionStart({ sessionId: "first" }, context);
+    await harness.handlers.companionStart({ sessionId: "second" }, context);
+    await harness.handlers.companionStop({ sessionId: "first" }, context);
+    assert.deepEqual(shutdowns, [], "an open panel still needs the warm Simulator");
+
+    await harness.handlers.companionStop({ sessionId: "second" }, context);
+    await new Promise(done => setTimeout(done, 120));
+    assert.deepEqual(shutdowns, ["shutdown"], "the idle timer hands the memory back");
+
+    await harness.cleanup();
+    assert.deepEqual(shutdowns, ["shutdown"], "an already released Simulator is not stopped twice");
 });
 
 test("cleanup disposes registrations, stops browsers then installs, and awaits companions", async t => {

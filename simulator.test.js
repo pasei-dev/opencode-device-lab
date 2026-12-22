@@ -11,6 +11,7 @@ import {
     installSimulator,
     resolveSimulator,
     selectSimulator,
+    shutdownSimulator,
     simulatorInventory,
 } from "./simulator.js";
 
@@ -74,6 +75,12 @@ function harness({ devices = [], runtimes = [], deviceTypes = [] } = {}) {
             const [, name, deviceTypeIdentifier, runtimeIdentifier] = args;
             state.devices.push({ udid, name, state: "Shutdown", deviceTypeIdentifier, runtimeIdentifier });
             return `${udid}\n`;
+        }
+        if (args[0] === "shutdown") {
+            const target = state.devices.find(item => item.udid === args[1]);
+            if (!target) throw Error(`Unexpected fake simctl call: ${args.join(" ")}`);
+            target.state = "Shutdown";
+            return "";
         }
         throw Error(`Unexpected fake simctl call: ${args.join(" ")}`);
     }
@@ -500,4 +507,20 @@ test("installSimulator streams runtime download output through progress", async 
         { phase: "creating" },
         { phase: "ready", percent: 100 },
     ]);
+});
+
+test("shutdownSimulator only stops a booted Device Lab device", async t => {
+    const idFile = await scratch(t);
+    await writeFile(idFile, `${udid}\n`, { mode: 0o600 });
+    const ours = harness({ devices: [device({ state: "Booted" })] });
+    assert.equal(await shutdownSimulator({ idFile, run: ours.run }), udid);
+    assert.deepEqual(ours.calls.filter(({ args }) => args[0] === "shutdown").map(({ args }) => args), [["shutdown", udid]]);
+
+    const running = harness({ devices: [device({ state: "Booted", name: "iPhone 15 Pro" })] });
+    assert.equal(await shutdownSimulator({ idFile, run: running.run }), null);
+    assert.equal(running.calls.some(({ args }) => args[0] === "shutdown"), false, "a user device is not ours to stop");
+
+    const cold = harness({ devices: [device({ state: "Shutdown" })] });
+    assert.equal(await shutdownSimulator({ idFile, run: cold.run }), null);
+    assert.equal(cold.calls.some(({ args }) => args[0] === "shutdown"), false);
 });

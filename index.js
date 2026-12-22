@@ -1,6 +1,6 @@
 import { Plugin } from "@opencode/plugin";
 import { DeviceLab } from "./rpc.js";
-import { selectSimulator, simulatorInventory } from "./simulator.js";
+import { selectSimulator, shutdownSimulator, simulatorInventory } from "./simulator.js";
 import {
     cancelSimulatorInstall,
     simulatorInstall,
@@ -38,10 +38,33 @@ export function createDeviceLabPlugin({
     start = startCompanion,
     stop = stopCompanion,
     stopAll = stopAllCompanions,
+    shutdown = shutdownSimulator,
+    idleShutdownMs = Number(process.env.DEVICE_LAB_SIMULATOR_IDLE_SHUTDOWN ?? 300) * 1000,
 } = {}) {
     return Plugin.define({
         id: "device-lab",
         async setup(ctx) {
+            let idleShutdown;
+            let openCompanions = 0;
+            let warm = false;
+            const cancelIdleShutdown = () => {
+                if (idleShutdown) clearTimeout(idleShutdown);
+                idleShutdown = undefined;
+            };
+            const shutdownIdle = async () => {
+                const wasWarm = warm || !!idleShutdown;
+                cancelIdleShutdown();
+                warm = false;
+                if (wasWarm) await shutdown().catch(() => {});
+            };
+            // Reopening a warm Simulator skips Safari's cold start, so the
+            // device outlives its panel until the last companion is gone.
+            const scheduleIdleShutdown = () => {
+                cancelIdleShutdown();
+                if (!(idleShutdownMs > 0)) return;
+                idleShutdown = setTimeout(() => { shutdownIdle(); }, idleShutdownMs);
+                idleShutdown.unref?.();
+            };
             const permissionHook = await ctx.permission.hook("evaluate", evaluation => {
                 if ((evaluation.action === downloadAction || evaluation.action === browserDownloadAction)
                     && evaluation.effect !== "deny")
@@ -102,9 +125,16 @@ export function createDeviceLabPlugin({
                 simulatorInstall: async (input, context) => jobResult(context, () => getInstall(input.id)),
                 cancelSimulatorInstall: async (input, context) => jobResult(context, () => cancelInstall(input.id)),
                 selectSimulator: async (input, context) => select({ ...input, signal: context.signal }),
-                companionStart: async (input, context) => start(input.sessionId, { signal: context.signal }),
+                companionStart: async (input, context) => {
+                    openCompanions++;
+                    warm = true;
+                    cancelIdleShutdown();
+                    return start(input.sessionId, { signal: context.signal });
+                },
                 companionStop: async input => {
                     await stop(input.sessionId);
+                    openCompanions = Math.max(0, openCompanions - 1);
+                    if (!openCompanions) scheduleIdleShutdown();
                     return {};
                 },
             });
@@ -152,6 +182,7 @@ export function createDeviceLabPlugin({
                 await stopBrowsers();
                 await stopInstalls();
                 await stopAll();
+                await shutdownIdle();
             };
         },
     });
