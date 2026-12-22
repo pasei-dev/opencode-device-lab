@@ -1,0 +1,71 @@
+:root {
+  color-scheme: light dark;
+  font: 13px -apple-system, system-ui, sans-serif;
+  background: var(--canvas, Canvas);
+  color: CanvasText;
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body { margin: 0; height: 100dvh; display: flex; flex-direction: column }
+form, output { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 12px }
+input, button, select { font: inherit; height: 28px }
+input { flex: 1 1 150px; min-width: 90px; padding-inline: 8px }
+output { justify-content: center; font-variant-numeric: tabular-nums; white-space: pre-wrap }
+main { flex: 1; min-height: 0; display: grid; place-items: center; overflow: hidden; position: relative }
+#phone {
+  --rim: 15px;
+  --radius: 44px;
+  --end: var(--rim);
+  position: absolute;
+  padding: var(--end) var(--rim);
+  border-radius: calc(var(--radius) + var(--rim));
+  background: #060607;
+  box-shadow: inset 0 0 0 1px #151619, inset 0 0 0 2px #969799,
+    inset 0 0 0 4px #414347, inset 0 0 0 5px #1e2023,
+    0 2px 3px #0002, 0 9px 22px -9px #0005;
+  transform: scale(var(--fit, 1));
+}
+#phone.landscape { padding: var(--rim) var(--end) }
+#screen {
+  position: relative; width: var(--width, 375px); height: var(--height, 812px);
+  background: #121315; border-radius: var(--radius); overflow: hidden;
+  touch-action: none; user-select: none;
+}
+#screen:focus-visible { outline: 3px solid Highlight; outline-offset: 3px }
+#frame { width: 100%; height: 100%; display: block; cursor: crosshair }
+[data-device="ios"] #frame { cursor: pointer }
+[data-device="ios"] .home { display: none }
+#idle { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 16px; color: #b7b9bf; font-size: 17px }
+#idle svg { color: #898c92 }
+#hint:empty { display: none }
+.hardware { position: absolute; inset: 0; pointer-events: none; z-index: 1 }
+.landscape .hardware { inset: 50% auto auto 50%; width: calc(var(--height) + 2 * var(--rim)); height: calc(var(--width) + 2 * var(--end)); transform: translate(-50%,-50%) rotate(-90deg) }
+.hardware i { display: block; position: absolute }
+.mute, .volume, .power {
+  width: 3px; left: -2px; border-radius: 2px;
+  background: linear-gradient(#797a7d, #303135 8%, #45464a 92%, #858689);
+}
+.mute { top: 16%; height: 4% }
+.volume { top: 24%; height: 7%; box-shadow: 0 76px #404145 }
+.power { left: auto; right: -2px; top: 30%; height: 11% }
+.camera, .home { left: 50%; transform: translateX(-50%); background: #060607 }
+.camera { top: calc(var(--rim) - 1px); width: 142px; height: 29px; border-radius: 0 0 20px 20px }
+.camera::after { content: ""; position: absolute; top: 9px; left: 15px; width: 10px; height: 10px; border-radius: 50%; background: radial-gradient(at 60% 40%, #273049, #0b0c11 53%); box-shadow: 0 0 0 2px #101114 }
+.home { bottom: calc(var(--rim) + 8px); width: 34%; height: 5px; background: #858589; border-radius: 8px }
+#phone[data-device="pro"] { --radius: 58px; --rim: 11px }
+[data-device="pro"] .camera { top: 22px; width: 125px; height: 36px; border-radius: 22px }
+[data-device="pro"] .camera::after { left: auto; right: 12px; top: 13px }
+#phone[data-device="pixel"] { --radius: 26px; --rim: 12px }
+[data-device="pixel"] .camera { top: 22px; width: 22px; height: 22px; border-radius: 50% }
+[data-device="pixel"] .camera::after { top: 6px; left: 6px }
+[data-device="pixel"] .mute { display: none }
+[data-device="pixel"] .volume { left: auto; right: -2px; top: 46%; height: 12%; box-shadow: none }
+[data-device="pixel"] .power { height: 7% }
+#phone[data-device="se"] { --end: 82px; --rim: 20px; border-radius: 56px }
+[data-device="se"] #screen { border-radius: 0 }
+[data-device="se"] .camera { top: 39px; width: 60px; height: 6px; border-radius: 6px; background: #242529 }
+[data-device="se"] .camera::after { top: -2px; left: -32px }
+[data-device="se"] .home { bottom: 14px; width: 54px; height: 54px; background: #090909; border-radius: 50%; border: 2px solid #494a4d }
+#phone.bare { padding: 0; box-shadow: 0 0 0 1px #8885; border-radius: 0 }
+.bare .hardware { display: none }
+.bare #screen { border-radius: 0 }

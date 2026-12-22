@@ -1,0 +1,7 @@
+id = "device-lab"
+name = "Device Lab"
+version = "0.3.0"
+contract = "1.22"
+entry = "init.js"
+capabilities = ["embeds", "process"]
+description = "Emulated mobile previews, optional Apple Simulator, and performance metrics."

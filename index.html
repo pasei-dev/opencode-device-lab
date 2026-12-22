@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Device Lab</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="client.js"></script>
+</head>
+<body>
+  <form hidden>
+    <input id="url" aria-label="Address" placeholder="Enter a URL" required autocomplete="off" spellcheck="false">
+    <button>Open</button>
+    <select id="mode" aria-label="Preview mode">
+      <option value="emulate">Device emulation</option><option value="ios">Apple Simulator</option>
+    </select>
+    <select id="device" aria-label="Emulated device">
+      <option value="mini">iPhone 13 mini</option><option value="se">iPhone SE</option>
+      <option value="pro">iPhone 16 Pro</option><option value="pixel">Pixel 7</option>
+    </select>
+    <button type="button" id="rotate">Rotate</button>
+    <button type="button" id="skin">Hide frame</button>
+    <select id="cpu" aria-label="CPU slowdown"><option value="1">CPU 1×</option><option value="4">CPU 4×</option><option value="6">CPU 6×</option></select>
+    <select id="network" aria-label="Network"><option value="native">Full speed</option><option value="4g">4G · 100 ms</option></select>
+    <button type="button" id="show" hidden>Open Simulator</button>
+  </form>
+  <main>
+    <div id="phone" data-device="mini">
+      <div class="hardware" aria-hidden="true">
+        <i class="mute"></i><i class="volume"></i><i class="power"></i>
+        <i class="camera"></i><i class="home"></i>
+      </div>
+      <div id="screen" tabindex="0" role="group" aria-label="Emulated device preview. Click to tap, use arrow keys to scroll.">
+        <div id="idle">
+          <svg width="48" height="48" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <circle cx="24" cy="24" r="20"/><ellipse cx="24" cy="24" rx="9" ry="20"/>
+            <path d="M4 24h40M8 12q16 7 32 0M8 36q16-7 32 0"/>
+          </svg>
+          <span id="hint"></span>
+        </div>
+        <img id="frame" hidden draggable="false" alt="Emulated device preview">
+      </div>
+    </div>
+  </main>
+  <output hidden></output>
+</body>
+</html>

@@ -1,0 +1,345 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { chmod, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const profiles = { mini: [375, 812], se: [375, 667], pro: [402, 874], pixel: [412, 915] };
+const downloads = resolve(process.env.DEVICE_LAB_DOWNLOADS || join(homedir(), "Downloads"));
+const actions = ["frame", "tap", "text", "key", "scroll", "back", "forward", "reload", "wait", "benchmark", "screenshot", "show"];
+const empty = new Set(["frame", "back", "forward", "reload", "benchmark", "screenshot", "show"]);
+// Safari in Apple Simulator has no input bridge, so only these travel to iOS mode.
+const safari = new Set(["frame", "wait", "screenshot", "show"]);
+const navigating = new Set(["tap", "text", "key", "scroll", "back", "forward", "reload"]);
+const pause = ms => new Promise(done => setTimeout(done, ms));
+
+const usage = `Device Lab drive: load a page in Device Lab, run actions, print one JSON result.
+
+Usage:
+  node drive.js <http(s)://url> [options]
+
+Options:
+  --mode emulate|ios      Engine to drive (default: emulate).
+  --device mini|se|pro|pixel
+                          Emulated device (default: mini).
+  --cpu 1|4|6             CPU throttling (default: 1).
+  --network native|4g     Network throttling (default: native).
+  --landscape             Turn the emulated device sideways.
+  --action '<json>'       Action to run in order; repeat the flag to chain.
+  --capture <path>        Also write the final frame there (JPEG, or PNG for iOS).
+  --help                  Print this help and exit.
+
+Actions:
+  frame, tap {"x":30,"y":40}, text {"text":"mini"}, key {"key":"Enter"},
+  scroll {"dy":-400}, back, forward, reload, wait {"ms":500}, benchmark, screenshot,
+  show. A flat object such as {"action":"tap","x":30,"y":40} works too.
+
+The iOS runtime and its download are optional and only needed for --mode ios.
+That mode accepts frame, wait, screenshot and show: Safari input happens in
+Apple Simulator, and benchmarks or throttling need --mode emulate.
+
+Output: one JSON object with ok, mode, width, height, results, frame and, with
+--capture, capture.`;
+
+let companion;
+let closing = false;
+
+async function close(code) {
+    if (closing) return;
+    closing = true;
+    if (companion) await stop(companion).catch(() => {});
+    process.exit(code);
+}
+process.once("SIGINT", () => close(130));
+process.once("SIGTERM", () => close(143));
+
+function invalid(message) {
+    const error = Error(message);
+    error.usage = true;
+    return error;
+}
+
+function parse(argv) {
+    const options = {
+        mode: "emulate", device: "mini", cpu: "1", network: "native",
+        landscape: false, capture: "", actions: [], rest: [], help: false,
+    };
+    for (let index = 0; index < argv.length; index++) {
+        const argument = argv[index];
+        if (argument === "--help") {
+            options.help = true;
+        } else if (argument === "--landscape") {
+            options.landscape = true;
+        } else if (!argument.startsWith("--")) {
+            options.rest.push(argument);
+        } else {
+            if (!["--mode", "--device", "--cpu", "--network", "--action", "--capture"].includes(argument))
+                throw invalid(`Unknown option ${argument}. Run --help.`);
+            const value = argv[++index];
+            if (value === undefined) throw invalid(`${argument} needs a value.`);
+            if (argument === "--action") options.actions.push(value);
+            else if (argument === "--capture") options.capture = value;
+            else options[argument.slice(2)] = value;
+        }
+    }
+    return options;
+}
+
+function shapeOf(name, fields, [width, height]) {
+    if (empty.has(name)) {
+        const extra = Object.keys(fields);
+        if (extra.length) throw invalid(`${name} takes no fields, not ${extra.join(", ")}.`);
+        return {};
+    }
+    if (name === "tap") {
+        const { x, y, ...extra } = fields;
+        if (Object.keys(extra).length) throw invalid(`tap takes only x and y, not ${Object.keys(extra).join(", ")}.`);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) throw invalid("tap needs numeric x and y.");
+        if (x < 0 || y < 0 || x >= width || y >= height)
+            throw invalid(`tap must be inside the ${width}x${height} viewport.`);
+        return { x, y };
+    }
+    if (name === "text") {
+        const { text, ...extra } = fields;
+        if (Object.keys(extra).length) throw invalid(`text takes only text, not ${Object.keys(extra).join(", ")}.`);
+        if (typeof text !== "string" || !text.length || text.length > 4000)
+            throw invalid("text needs 1 to 4000 characters.");
+        return { text };
+    }
+    if (name === "key") {
+        const { key, ...extra } = fields;
+        if (Object.keys(extra).length) throw invalid(`key takes only key, not ${Object.keys(extra).join(", ")}.`);
+        if (typeof key !== "string" || !key.trim() || key.length > 32)
+            throw invalid("key needs a name up to 32 characters.");
+        return { key };
+    }
+    if (name === "scroll") {
+        const { dy, ...extra } = fields;
+        if (Object.keys(extra).length) throw invalid(`scroll takes only dy, not ${Object.keys(extra).join(", ")}.`);
+        if (!Number.isFinite(dy) || Math.abs(dy) > 10000)
+            throw invalid("scroll needs a dy number from -10000 to 10000.");
+        return { dy };
+    }
+    const { ms, ...extra } = fields;
+    if (Object.keys(extra).length) throw invalid(`wait takes only ms, not ${Object.keys(extra).join(", ")}.`);
+    if (!Number.isInteger(ms) || ms < 0 || ms > 60000) throw invalid("wait needs whole ms from 0 to 60000.");
+    return { ms };
+}
+
+function action(text, viewport, mode) {
+    let value;
+    try {
+        value = JSON.parse(text);
+    } catch {
+        throw invalid(`--action is not JSON: ${text}`);
+    }
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw invalid("--action needs a JSON object.");
+    let name;
+    let fields;
+    if (typeof value.action === "string" || typeof value.name === "string") {
+        name = typeof value.action === "string" ? value.action : value.name;
+        fields = { ...value };
+        delete fields.action;
+        delete fields.name;
+    } else {
+        const entries = Object.entries(value);
+        if (entries.length !== 1)
+            throw invalid('Name one action per --action, such as {"screenshot":{}} or {"action":"screenshot"}.');
+        [name] = entries[0];
+        fields = entries[0][1];
+        if (!fields || typeof fields !== "object" || Array.isArray(fields))
+            throw invalid(`Give ${name} a JSON object of fields.`);
+    }
+    if (!actions.includes(name)) throw invalid(`Unknown action "${name}". Use ${actions.join(", ")}.`);
+    const shape = shapeOf(name, fields, viewport);
+    if (mode === "ios" && !safari.has(name))
+        throw invalid(`iOS mode runs only frame, wait, screenshot and show, so ${name} needs --mode emulate. Safari input happens in Apple Simulator; benchmarks or throttling need Device emulation.`);
+    if (mode === "emulate" && name === "show") throw invalid("show opens Apple Simulator. Use --mode ios.");
+    return { name, fields: shape };
+}
+
+function configure(options) {
+    if (options.rest.length !== 1) throw invalid("Give one http or https URL. Run --help for options.");
+    let target;
+    try {
+        target = new URL(options.rest[0]);
+    } catch {
+        throw invalid(`Not a URL: ${options.rest[0]}`);
+    }
+    if (!["http:", "https:"].includes(target.protocol)) throw invalid("Use an http or https URL.");
+    if (target.username || target.password) throw invalid("Remove credentials from the URL.");
+    if (!["emulate", "ios"].includes(options.mode))
+        throw invalid(`Unknown mode "${options.mode}". Use emulate or ios.`);
+    if (!profiles[options.device])
+        throw invalid(`Unknown device "${options.device}". Use mini, se, pro or pixel.`);
+    const cpu = Number(options.cpu);
+    if (![1, 4, 6].includes(cpu)) throw invalid(`CPU must be 1, 4 or 6, not "${options.cpu}".`);
+    if (!["native", "4g"].includes(options.network))
+        throw invalid(`Network must be native or 4g, not "${options.network}".`);
+    if (options.mode === "ios" && (options.device !== "mini" || cpu !== 1
+        || options.network !== "native" || options.landscape))
+        throw invalid("iOS mode uses iPhone 13 mini at CPU 1 with native network in portrait. Use --mode emulate for other settings.");
+    const [width, height] = profiles[options.device];
+    const viewport = options.landscape ? [height, width] : [width, height];
+    return {
+        url: target.href, mode: options.mode, device: options.device, cpu,
+        network: options.network, landscape: options.landscape, capture: options.capture,
+        actions: options.actions.map(value => action(value, viewport, options.mode)),
+    };
+}
+
+function launch() {
+    const child = spawn(process.execPath, [join(here, "server.js"), "--managed"], {
+        cwd: here, stdio: ["pipe", "pipe", "pipe"],
+        env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH || "0" },
+    });
+    child.stdin.on("error", () => {});
+    let errors = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", chunk => {
+        errors = (errors + chunk).slice(-2048);
+    });
+    let timer;
+    const ready = new Promise((done, reject) => {
+        let text = "";
+        let settled = false;
+        const settle = (error, origin) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (error) reject(error);
+            else done(origin);
+        };
+        timer = setTimeout(() => settle(Error("Device Lab did not start within 60 seconds.")), 60000);
+        child.stdout.setEncoding("utf8");
+        child.stdout.on("data", chunk => {
+            text = (text + chunk).slice(-4096);
+            const match = /Device Lab: (http:\/\/127\.0\.0\.1:\d+)\//.exec(text);
+            if (match) settle(null, new URL(match[1]).origin);
+        });
+        child.once("error", error => settle(Error(`Could not start Device Lab: ${error.message}`)));
+        child.once("exit", (code, signal) => {
+            const detail = errors.trim().split("\n").pop();
+            settle(Error(`Device Lab failed to start (${signal ?? code})${detail ? `: ${detail}` : "."}`));
+        });
+    });
+    return { child, ready };
+}
+
+async function stop(child) {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const exited = once(child, "exit");
+    child.stdin.end();
+    // Apple allows simctl shutdown up to 60 seconds; do not strand a booted device.
+    const watchdog = setTimeout(() => child.kill("SIGKILL"), 70000);
+    try {
+        await exited;
+    } finally {
+        clearTimeout(watchdog);
+    }
+}
+
+async function call(origin, body) {
+    const timeout = body.action === "run" && body.mode === "ios" ? 300000
+        : body.action === "benchmark" ? 120000 : 45000;
+    let response;
+    let result;
+    try {
+        response = await fetch(`${origin}/api`, {
+            method: "POST",
+            headers: { origin, "content-type": "application/json" },
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(timeout),
+        });
+        result = await response.json();
+    } catch (error) {
+        if (["AbortError", "TimeoutError"].includes(error.name))
+            throw Error(`Device Lab ${body.action} timed out after ${timeout / 1000} seconds.`);
+        throw error;
+    }
+    if (!response.ok) throw Error(result.error || `Device Lab answered ${response.status}.`);
+    return result;
+}
+
+const strip = ({ image, ...rest }) => rest;
+
+async function settle(origin, id) {
+    let previous;
+    for (let attempt = 0; attempt < 30; attempt++) {
+        let current;
+        try {
+            current = strip(await call(origin, { action: "frame", id, image: false }));
+        } catch (error) {
+            if (!/context was destroyed|navigation|navigating|capture screenshot/i.test(error.message)) throw error;
+            previous = undefined;
+            await pause(100);
+            continue;
+        }
+        if (previous && current.url === previous.url && current.generation === previous.generation) return;
+        previous = current;
+        await pause(100);
+    }
+    throw Error("Page did not settle after 30 frame checks.");
+}
+
+async function perform(origin, id, item, mode) {
+    if (item.name === "wait") {
+        await pause(item.fields.ms);
+        return { action: "wait", ms: item.fields.ms };
+    }
+    if (mode === "emulate" && ["benchmark", "screenshot"].includes(item.name)) await settle(origin, id);
+    const result = strip(await call(origin, {
+        action: item.name, id, ...item.fields, ...(item.name === "frame" ? { image: false } : {}),
+    }));
+    if (mode === "emulate" && navigating.has(item.name)) await settle(origin, id);
+    if (item.name === "screenshot")
+        return { action: "screenshot", ...result, path: join(downloads, result.name) };
+    return { action: item.name, ...item.fields, ...result };
+}
+
+async function main(argv) {
+    const options = parse(argv);
+    if (options.help) {
+        await new Promise(done => process.stdout.write(`${usage}\n`, done));
+        return 0;
+    }
+    const plan = configure(options);
+    const { child, ready } = launch();
+    companion = child;
+    try {
+        const origin = await ready;
+        const run = await call(origin, {
+            action: "run", panel: randomUUID(), mode: plan.mode, device: plan.device,
+            cpu: plan.cpu, network: plan.network, landscape: plan.landscape, url: plan.url,
+        });
+        const results = [];
+        for (const item of plan.actions) results.push(await perform(origin, run.id, item, plan.mode));
+        if (plan.mode === "emulate") await settle(origin, run.id);
+        const final = await call(origin, { action: "frame", id: run.id, image: !!plan.capture });
+        const output = {
+            ok: true, mode: run.mode ?? plan.mode, width: run.width, height: run.height,
+            results, frame: strip(final),
+        };
+        if (plan.capture) {
+            const file = resolve(plan.capture);
+            await writeFile(file, Buffer.from(final.image, "base64"), { mode: 0o600 });
+            await chmod(file, 0o600);
+            output.capture = file;
+        }
+        await stop(child);
+        await new Promise(done => process.stdout.write(`${JSON.stringify(output)}\n`, done));
+        return 0;
+    } finally {
+        await stop(child);
+    }
+}
+
+try {
+    process.exitCode = await main(process.argv.slice(2));
+} catch (error) {
+    process.stderr.write(`${error.message}\n`);
+    process.exitCode = error.usage ? 2 : 1;
+}

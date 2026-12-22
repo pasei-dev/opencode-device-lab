@@ -1,0 +1,377 @@
+const plugin = require("@opencode/plugin");
+const ui = require("@opencode/ui");
+
+module.exports = plugin.defineWindow((ctx) => {
+    const Embeds = ctx.GetService("Embeds");
+    const Layout = ctx.GetService("Layout");
+    const Sessions = ctx.GetService("Sessions");
+    const Theme = ctx.GetService("Theme");
+    const changed = ctx.CreateSignal();
+    const panels = new Map();
+    const pending = new Map();
+    const Process = ctx.GetService("Process");
+    const Toast = ctx.GetService("Toast");
+    const devices = [
+        { value: "mini", label: "iPhone 13 mini" },
+        { value: "se", label: "iPhone SE" },
+        { value: "pro", label: "iPhone 16 Pro" },
+        { value: "pixel", label: "Pixel 7" },
+    ];
+    const menus = {
+        device: { label: "Emulated device", options: devices },
+        cpu: { label: "CPU slowdown", options: [
+            { value: "1", label: "CPU 1×" }, { value: "4", label: "CPU 4×" },
+            { value: "6", label: "CPU 6×" },
+        ] },
+        network: { label: "Network", options: [
+            { value: "native", label: "Full speed" }, { value: "4g", label: "4G · 100 ms" },
+        ] },
+    };
+
+    function send(state, run) {
+        const ok = Embeds.PostMessage(state.embed, {
+            config: state.config, run, canvas: Theme.Resolve("bg-weak"),
+        });
+        if (ok && run) {
+            state.busy = true;
+            state.metrics = undefined;
+            state.comparison = undefined;
+            state.live = false;
+            state.error = "";
+        }
+        if (!ok) {
+            state.ready = false;
+            state.message = "Connection lost";
+        }
+        changed.Fire();
+    }
+
+    Theme.Changed.Connect(() => {
+        for (const state of panels.values()) {
+            if (state.ready) Embeds.PostMessage(state.embed, { canvas: Theme.Resolve("bg-weak") });
+        }
+    });
+    Embeds.Message.Connect((id, message) => {
+        for (const state of panels.values()) {
+            if (state.embed !== id || !message) continue;
+            if (message.ready) {
+                state.ready = true;
+                state.busy = false;
+                send(state, !!state.config.url);
+                return;
+            }
+            if (message.notice) {
+                Toast.Info("Device Lab", message.notice);
+                return;
+            }
+            if (message.error) {
+                state.testing = false;
+                state.comparison = undefined;
+                state.live = false;
+                state.busy = false;
+                state.metrics = undefined;
+                state.error = message.error;
+                changed.Fire();
+                continue;
+            }
+            if (message.comparison || message.commandError) {
+                state.testing = false;
+                state.comparison = message.comparison;
+                if (message.commandError) Toast.Error("Device Lab", message.commandError);
+                changed.Fire();
+                return;
+            }
+            if (message.generation !== state.generation) {
+                state.testing = false;
+                state.comparison = undefined;
+                state.generation = message.generation;
+            }
+            if (message.url && message.url !== state.config.url) {
+                if (!state.editor.Focused() || state.editor.Text() === state.config.url) state.editor.SetText(message.url);
+                state.config.url = message.url;
+                state.comparison = undefined;
+            }
+            state.back = message.back;
+            state.forward = message.forward;
+            state.live = !message.busy && !message.error;
+            state.busy = !!message.busy;
+            state.metrics = message.metrics;
+            state.error = message.error || "";
+            changed.Fire();
+        }
+    });
+    Embeds.Changed.Connect(id => {
+        for (const state of panels.values()) {
+            if (state.embed !== id) continue;
+            const status = Embeds.State(id);
+            if (status.status === "error" || status.status === "unavailable") {
+                state.ready = false;
+                state.message = "Companion offline";
+                changed.Fire();
+            }
+        }
+    });
+
+    function stopChild(child) {
+        if (!child?.Running()) return;
+        try {
+            child.Write("", true);
+        } catch {
+            // The child can exit between Running() and Write().
+        }
+    }
+
+    function dispose(sessionId) {
+        const state = panels.get(sessionId);
+        panels.delete(sessionId);
+        pending.delete(sessionId);
+        if (state?.embed) Embeds.Close(state.embed);
+        stopChild(state?.child);
+    }
+    ctx.Disposing.Connect(() => {
+        for (const sessionId of panels.keys()) dispose(sessionId);
+    });
+
+    function connect(sessionId) {
+        if (panels.has(sessionId)) return;
+        const address = pending.get(sessionId) || "";
+        pending.delete(sessionId);
+        const state = {
+            embed: "", message: "", editor: ctx.CreateEditor(address),
+            config: { mode: "emulate", device: "mini", cpu: 1, network: "native", landscape: false, bare: false, url: address },
+            ready: false, busy: false, testing: false, error: "",
+        };
+        panels.set(sessionId, state);
+        try {
+            if (!Embeds.Available()) throw Error("Web embeds are unavailable in this build.");
+            const child = Process.Spawn({
+                program: "/bin/sh",
+                args: ["-c", 'cd -P "$HOME/Library/Application Support/rune-opencode/plugins/device-lab" && cd .. && exec node server.js --managed'],
+                env: { PLAYWRIGHT_BROWSERS_PATH: "0", PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" },
+                keepStdin: true,
+            });
+            state.child = child;
+            let output = "";
+            let opened = false;
+            child.Output.Connect(async (stream, text) => {
+                if (opened || stream !== "stdout" || panels.get(sessionId) !== state) return;
+                output += text;
+                const match = output.match(/Device Lab: (http:\/\/127\.0\.0\.1:\d+\/)/);
+                if (!match) return;
+                opened = true;
+                try {
+                    const id = await Embeds.CreateAsync({
+                        url: match[1] + "#rune", title: "Device Lab", backgroundColor: "bg-weak",
+                    });
+                    if (panels.get(sessionId) !== state) return Embeds.Close(id);
+                    state.embed = id;
+                } catch (error) {
+                    state.message = String(error);
+                    stopChild(child);
+                }
+                changed.Fire();
+            });
+            child.Exited.Connect(() => {
+                if (panels.get(sessionId) !== state) return;
+                state.ready = false;
+                state.testing = false;
+                state.message ||= "Companion stopped. Check Node and Playwright.";
+                changed.Fire();
+            });
+        } catch (error) {
+            state.message = String(error);
+        }
+        changed.Fire();
+    }
+
+    function toolbar(view, state, width) {
+        const config = state.config;
+        const locked = !state.ready || state.busy || state.testing;
+        const ios = config.mode === "ios";
+        const command = action => Embeds.PostMessage(state.embed, { action });
+        const icon = (name, label, action, pressed = false, disabled = locked) => ui.iconButton({
+            key: name, icon: name, label, help: label, pressed, disabled,
+            variant: "ghost-muted", size: name === "refresh" ? "large" : "small",
+            helpSide: "top", onPress: disabled ? undefined : view.Handler(action),
+        });
+        function change(key, value) {
+            if (state.busy || state.testing || config[key] === value) return;
+            config[key] = value;
+            if (key === "mode" && value === "ios")
+                Object.assign(config, { device: "mini", cpu: 1, network: "native", landscape: false });
+            if (state.ready) send(state, key !== "bare" && !!config.url);
+            else changed.Fire();
+        }
+        function select(key) {
+            const unavailable = ios && key !== "device";
+            return ui.select({
+                key: `device-lab-${key}`, ...menus[key], value: String(config[key]),
+                disabled: !!(state.busy || state.testing || unavailable), minW: 0,
+                w: { device: 132, cpu: 86, network: 116 }[key],
+                help: unavailable ? "Applies to Device emulation, not Apple Simulator" : {
+                    device: "Change emulated device and reload",
+                    cpu: "CPU slowdown · 1× is normal speed",
+                    network: "Network · 4G limits downloads to 4 Mbps and uploads to 1 Mbps",
+                }[key],
+                onChange: view.Handler(event => change(key, key === "cpu" ? Number(event.value) : event.value)),
+            });
+        }
+        function open() {
+            if (locked) return;
+            const address = state.editor.Text().trim();
+            if (!address) return state.editor.Focus();
+            config.url = address;
+            send(state, true);
+        }
+        const frame = [
+            ...(!ios ? [icon("outline-rotate-clockwise", "Rotate device and reload", () => change("landscape", !config.landscape))] : []),
+            icon(config.bare ? "collapse" : "expand", config.bare ? "Show frame" : "Hide frame",
+                () => change("bare", !config.bare)),
+        ];
+        const address = [
+            ...(!ios ? [
+                icon("arrow-left", "Back", () => command("back"), false, locked || !state.back),
+                icon("arrow-right", "Forward", () => command("forward"), false, locked || !state.forward),
+            ] : []),
+            ui.field({
+                key: "address", editor: state.editor, label: "Page address", placeholder: "Enter a URL",
+                icon: "globe", grow: 1, minW: 0, disabled: locked, onSubmit: view.Handler(open),
+            }),
+            state.busy ? ui.loader({ size: 16 }) : icon("refresh",
+                config.url ? "Reload address" : "Open address", open),
+            icon("download", "Save PNG to Downloads", () => command("screenshot"), false, locked || !state.live),
+        ];
+        const device = ios ? ui.text("iPhone 13 mini · Safari", {
+            key: "device-lab-ios-device", size: 12, w: 132, truncate: true,
+            help: "Real Safari in Apple’s dedicated Simulator",
+        }) : select("device");
+        const mode = ui.button({
+            key: "device-lab-mode", text: "Apple Simulator", label: ios ? "Apple Simulator, selected" : "Apple Simulator",
+            size: "small", variant: ios ? "contrast" : "ghost", pressed: ios,
+            disabled: !!(state.busy || state.testing),
+            help: ios ? "Leave Apple Simulator and return to Device emulation"
+                : "Optional real Safari on iPhone 13 mini · requires an Xcode iOS runtime",
+            onPress: view.Handler(() => change("mode", ios ? "emulate" : "ios")),
+        });
+        const limits = [select("cpu"), select("network"), ...(ios ? [ui.button({
+            key: "device-lab-open-simulator", text: "Open Simulator", size: "small", variant: "ghost",
+            disabled: locked || !state.live,
+            help: "Interact with Safari in Apple’s Simulator",
+            onPress: view.Handler(() => command("show")),
+        })] : [])];
+        const row = children => ui.row({ w: "full", minW: 0, align: "center", gap: 4 }, children);
+        const rows = width >= 1000 ? [row([...address, device, mode, ...frame, ...limits])]
+            : width >= 700 ? [row(address), row([device, mode, ...frame, ...limits])]
+            : width >= 450 ? [row(address), row([device, mode, ...frame]), row(limits)]
+            : width >= 370 ? [row([...address, ...frame]), row([device, mode]), row(limits)]
+            : [row(address), row([device, mode]), row(frame), row(limits)];
+        return ui.col({ w: "full", px: 10, py: 8, gap: 6 }, rows);
+    }
+
+    function footer(view, state, width) {
+        if (state.error) return [ui.text(state.error, {
+            size: 12, wrap: true, maxLines: 3, px: 12, py: 8, color: "status-danger",
+        })];
+        const m = state.comparison?.current ?? state.metrics;
+        if (!m) return [];
+        const metrics = [
+            ["ttfb", "TTFB", "Time to first byte"],
+            ["fcp", "FCP", "First contentful paint"],
+            ["lcp", "LCP", "Largest contentful paint"],
+            ["load", "Load", "Page load"],
+            ["cls", "CLS", "Cumulative layout shift"],
+            ["overflow", "Overflow", "Horizontal overflow"],
+        ];
+        const columns = width >= 460 ? 6 : width >= 260 ? 3 : 2;
+        const rows = [];
+        rows.push(ui.row({ w: "full", align: "center", gap: 6 }, [
+            ui.text(state.testing ? "Measuring 3 loads…" : state.comparison?.previous ? "Median · previous below" : state.comparison ? "Median of 3 loads" : "Live",
+                { size: 12, grow: 1, color: "text-weak" }),
+            ...(state.comparison ? [ui.button({
+                text: "Live", size: "small", variant: "ghost",
+                onPress: view.Handler(() => { state.comparison = undefined; changed.Fire(); }),
+            })] : []),
+            ui.button({
+                text: "Benchmark", size: "small", variant: "ghost", disabled: !!state.testing,
+                help: "Compare three fresh loads with the previous run at these settings",
+                onPress: view.Handler(() => {
+                    state.testing = Embeds.PostMessage(state.embed, { action: "benchmark" });
+                    changed.Fire();
+                }),
+            }),
+        ]));
+        for (let i = 0; i < metrics.length; i += columns) {
+            const cells = metrics.slice(i, i + columns).map(([key, title, help]) =>
+                ui.col({ key, help, grow: 1, w: 0, minW: 0, gap: 2 }, [
+                    ui.text(title, { size: 12, color: "text-weak" }),
+                    ui.text(m[key], {
+                        size: 13, weight: "medium", truncate: true,
+                        color: key === "overflow" && parseFloat(m[key]) > 0 ? "status-danger" : "text-strong",
+                    }),
+                    ...(state.comparison?.previous ? [ui.text(state.comparison.previous[key], {
+                        size: 12, color: "text-weak", help: "Previous median", truncate: true,
+                    })] : []),
+                ]));
+            rows.push(ui.row({ w: "full", gap: 4 }, cells));
+        }
+        return [ui.col({ w: "full", px: 12, py: 8, gap: 8 }, rows)];
+    }
+
+    ctx.AddPanel({
+        id: "simulation",
+        title: "Device Lab",
+        description: "Mobile simulation and performance",
+        icon: "monitor",
+        width: 540,
+        transient: true,
+        onFocus: props => connect(props.sessionId),
+        onClose: props => dispose(props.sessionId),
+        render: (view, props) => {
+            changed.Version();
+            const state = panels.get(props.sessionId);
+            const embed = state?.embed;
+            if (!state) return ui.text("Connecting…");
+            return ui.col({ w: "full", h: "full", minH: 0 }, [
+                toolbar(view, state, props.width ?? 540),
+                ...(state.ready || !state.message ? [] : [ui.row({ align: "center", px: 12, py: 6, gap: 8 }, [
+                    ui.text(state.message, { grow: 1, size: 12, wrap: true }),
+                    ui.button({
+                        text: "Reconnect", size: "small", variant: "ghost",
+                        help: "Restart the companion",
+                        onPress: view.Handler(() => {
+                            dispose(props.sessionId);
+                            return connect(props.sessionId);
+                        }),
+                    }),
+                ])]),
+                ...(embed ? [ui.embed({ key: embed, embed, w: "full", grow: 1, minH: 0, minW: 0 })] : []),
+                ...footer(view, state, props.width ?? 540),
+            ]);
+        },
+    });
+
+    ctx.AddCommand({
+        id: "open",
+        title: "Device Lab: Open mobile preview",
+        description: "Optionally pass a page URL",
+        slash: { name: "device-lab", arguments: true },
+        requiresSession: true,
+        run: input => {
+            const session = Sessions.Routed();
+            if (!session) return;
+            Layout.OpenPanel("simulation", { sessionId: session.id });
+            const address = input?.trim() || "";
+            if (!address) return;
+            const state = panels.get(session.id);
+            if (!state) return pending.set(session.id, address);
+            if (state.busy || state.testing) {
+                Toast.Info("Device Lab", "Wait for the current run to finish before opening another address.");
+                return;
+            }
+            state.editor.SetText(address);
+            state.config.url = address;
+            if (state.ready) send(state, true);
+            else changed.Fire();
+        },
+    });
+});
