@@ -358,7 +358,7 @@ async function main(argv) {
         const final = await call(origin, { action: "frame", id: run.id, image: !!plan.capture });
         const output = {
             ok: true, mode: run.mode ?? plan.mode, width: final.width ?? run.width, height: final.height ?? run.height,
-            results, frame: strip(final),
+            device: final.device ?? run.device, results, frame: strip(final),
         };
         if (plan.capture) {
             const file = resolve(plan.capture);

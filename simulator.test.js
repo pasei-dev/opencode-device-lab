@@ -210,7 +210,7 @@ test("resolveSimulator rejects missing and unknown IDs with setup guidance", asy
     const missingIdFile = await scratch(t);
     const missing = harness();
     await assert.rejects(resolveSimulator({ idFile: missingIdFile, run: missing.run }), error => {
-        assert.match(error.message, /Choose Set up iOS in Device Lab/);
+        assert.match(error.message, /Open Device Lab and create or choose a Simulator/);
         assert.match(error.message, /Device emulation needs no iOS download/);
         return true;
     });
@@ -220,7 +220,7 @@ test("resolveSimulator rejects missing and unknown IDs with setup guidance", asy
     const unknown = harness();
     await assert.rejects(resolveSimulator({ idFile: unknownIdFile, run: unknown.run }), error => {
         assert.match(error.message, /configured Simulator is not installed or available/);
-        assert.match(error.message, /Choose Set up iOS in Device Lab/);
+        assert.match(error.message, /Open Device Lab and create or choose a Simulator/);
         return true;
     });
 
@@ -228,8 +228,7 @@ test("resolveSimulator rejects missing and unknown IDs with setup guidance", asy
     const explicit = harness();
     await assert.rejects(resolveSimulator({ udid, idFile: explicitIdFile, run: explicit.run }), error => {
         assert.match(error.message, /selected Simulator is not installed or available/);
-        assert.match(error.message, /Choose Set up iOS in Device Lab/);
-        assert.match(error.message, /select another UDID/);
+        assert.match(error.message, /Open Device Lab and choose another UDID, or create a Simulator/);
         return true;
     });
 });

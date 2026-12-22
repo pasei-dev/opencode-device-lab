@@ -107,9 +107,9 @@ export async function resolveSimulator({ udid, idFile = defaultIdFile, run = sim
         throw Error("Invalid Simulator UDID.");
     const state = await readState(idFile, run, signal);
     const id = (udid || state.configured || "").toUpperCase();
-    if (!id) throw Error("Apple Simulator is optional. Choose Set up iOS in Device Lab or ask the agent to install a Simulator. Device emulation needs no iOS download.");
+    if (!id) throw Error("iOS Simulator is optional. Open Device Lab and create or choose a Simulator, or ask the agent to install one. Device emulation needs no iOS download.");
     const device = state.devices.find(item => item.udid.toUpperCase() === id);
-    if (!device) throw Error(udid ? "The selected Simulator is not installed or available. Choose Set up iOS in Device Lab or select another UDID." : "The configured Simulator is not installed or available. Choose Set up iOS in Device Lab.");
+    if (!device) throw Error(udid ? "The selected Simulator is not installed or available. Open Device Lab and choose another UDID, or create a Simulator." : "The configured Simulator is not installed or available. Open Device Lab and create or choose a Simulator.");
     return device;
 }
 

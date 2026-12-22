@@ -22,6 +22,8 @@
     "runtime.js",
     "browser.js",
     "simulator.js",
+    "simulator-app.js",
+    "devices.js",
     "jobs.js",
     "progress.js",
     "png.js",
@@ -54,7 +56,7 @@
     "verify:ios:driver": "node verify-ios-driver.js",
     "drive": "node drive.js",
     "start": "PLAYWRIGHT_BROWSERS_PATH=0 node server.js",
-    "test": "PLAYWRIGHT_BROWSERS_PATH=0 node --test test.js benchmark.test.js ui.test.js drive.test.js setup-ios.test.js wir.test.js server.test.js simulator.test.js jobs.test.js browser.test.js companion.test.js plugin.test.js rune.test.js"
+    "test": "PLAYWRIGHT_BROWSERS_PATH=0 node --test devices.test.js simulator-app.test.js test.js benchmark.test.js ui.test.js drive.test.js setup-ios.test.js wir.test.js server.test.js simulator.test.js jobs.test.js browser.test.js companion.test.js plugin.test.js rune.test.js"
   },
   "dependencies": {
     "@opencode/plugin": "2.6.6",

@@ -176,6 +176,14 @@ test("shutdown during Safari replacement does not open another preview", { timeo
     assert.deepEqual(screenshot.body, {
         name: screenshot.body.name, image: saved.toString("base64"), width: 812, height: 375,
         url: target, generation: 0, mode: "ios",
+        device: {
+            mode: "ios", name: "iPhone 13 mini",
+            deviceType: "com.apple.CoreSimulator.SimDeviceType.iPhone-13-mini", runtime: "iOS 27.3",
+            width: 812, height: 375, pixelRatio: 3, coordinateSpace: "pixels", orientation: "landscape",
+            points: { width: 271, height: 125 },
+            notch: { kind: "notch", width: 486, height: 90, radius: 45, top: 0, side: "left" },
+            safeArea: { top: 0, right: 150, bottom: 63, left: 150 },
+        },
     });
 
     const replacement = post(origin, input).then(
@@ -291,5 +299,11 @@ test("emulation screenshot returns the saved PNG bytes and metadata", { timeout:
         name: screenshot.body.name, image: saved.toString("base64"),
         width: saved.readUInt32BE(16), height: saved.readUInt32BE(20),
         url, generation: 0, mode: "emulate",
+        device: {
+            mode: "emulate", id: "mini", name: "iPhone 13 mini",
+            width: 375, height: 812, pixelRatio: 3, coordinateSpace: "css", orientation: "portrait",
+            notch: { kind: "notch", width: 162, height: 30, radius: 15, top: 0, side: "top" },
+            safeArea: { top: 50, bottom: 34, left: 0, right: 0 },
+        },
     });
 });

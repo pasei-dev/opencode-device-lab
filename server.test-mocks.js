@@ -42,7 +42,15 @@ export async function openSafari(url, options) {
             setInterval(() => {}, 1000);
         });
     }
-    return { close: closeFirstPreview, frame: async () => rotatedFrame(), width: 375, height: 812 };
+    return {
+        close: closeFirstPreview, frame: async () => rotatedFrame(), width: 375, height: 812,
+        device: {
+            udid: "582059AB-1CEA-416A-957B-61D1FD521D15",
+            name: "Device Lab — iPhone 13 mini",
+            runtimeName: "iOS 27.3",
+            deviceTypeIdentifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-13-mini",
+        },
+    };
 }
 
 export function cancelSafari() {

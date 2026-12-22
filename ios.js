@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { waitForSafariLoad } from "./wir.js";
 import { resolveSimulator } from "./simulator.js";
+import { showSimulator } from "./simulator-app.js";
 import { pngDimensions } from "./png.js";
 
 const maximum = 32 * 1024 * 1024;
@@ -90,6 +91,7 @@ export async function openSafari(url, { udid: selected } = {}) {
     let release;
     let booted = false;
     let udid;
+    let device;
     let width;
     let height;
     let closed = false;
@@ -127,7 +129,7 @@ export async function openSafari(url, { udid: selected } = {}) {
     };
     try {
         release = await acquire();
-        const device = await resolveSimulator({ udid: selected });
+        device = await resolveSimulator({ udid: selected });
         udid = device.udid;
         if (device.state !== "Booted") {
             try {
@@ -163,10 +165,11 @@ export async function openSafari(url, { udid: selected } = {}) {
         },
         show: async () => {
             if (closed) throw Error("Simulator session is closed.");
-            await run("/usr/bin/open", ["-a", "Simulator", "--args", "-CurrentDeviceUDID", udid], { timeout: 30000, label: "open Simulator", signal });
+            await showSimulator(udid, { signal });
         },
         close: stop,
         width,
         height,
+        device,
     };
 }

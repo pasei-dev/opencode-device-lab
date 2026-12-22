@@ -7,6 +7,7 @@ import { createServer } from "node:http";
 import { chromium, devices } from "playwright";
 import { observe } from "./observe.js";
 import { cancelSafari } from "./ios.js";
+import { describeEmulation, describeSimulator } from "./devices.js";
 import { pngDimensions } from "./png.js";
 import { selectSimulator, simulatorInventory } from "./simulator.js";
 import { cancelSimulatorInstall, simulatorInstall, startSimulatorInstall, stopSimulatorInstalls } from "./jobs.js";
@@ -130,11 +131,19 @@ async function run(input) {
         throw Error("Simulator closed.");
     }
     const active = { id, ...preview, config, generation: 0, lastSeen: Date.now() };
+    active.device = mode === "ios"
+        ? describeSimulator({
+            deviceType: preview.safari.device?.deviceTypeIdentifier ?? "",
+            name: preview.safari.device?.name?.replace(/^Device Lab — /, "") ?? "",
+            runtime: preview.safari.device?.runtimeName ?? "",
+            width: preview.viewport.width, height: preview.viewport.height,
+        })
+        : describeEmulation(device, { landscape: !!landscape });
     preview.page?.on("framenavigated", frame => {
         if (frame === preview.page.mainFrame()) active.generation++;
     });
     previews.set(panel, active);
-    return { id, ...preview.viewport, mode: config.mode };
+    return { id, ...preview.viewport, mode: config.mode, device: active.device };
 }
 
 async function handle(input) {
@@ -178,11 +187,12 @@ async function handle(input) {
     active.lastSeen = Date.now();
     if (input.action === "screenshot") {
         const png = safari ? await safari.frame() : await page.screenshot({ type: "png" });
-        const name = `Device Lab ${active.config.mode === "ios" ? "ios-simulator" : active.config.device} ${Date.now()}.png`;
-        await writeFile(join(downloads, name), png, { flag: "wx", mode: 0o600 });
+        const base = `Device Lab ${active.config.mode === "ios" ? "ios-simulator" : active.config.device} ${Date.now()}.png`;
+        const name = await saveScreenshot(base, png);
         return {
             name, image: png.toString("base64"), ...pngDimensions(png),
             url: active.config.url, generation: active.generation, mode: active.config.mode,
+            device: active.device,
         };
     }
     if (safari) {
@@ -193,18 +203,30 @@ async function handle(input) {
         if (input.action !== "frame")
             throw Error("Use Apple Simulator for Safari input. Benchmarks and throttling require Device emulation.");
         const image = input.image === false ? null : await safari.frame();
-        if (image) active.viewport = pngDimensions(image);
+        if (image) {
+            active.viewport = pngDimensions(image);
+            active.device = describeSimulator({
+                deviceType: safari.device?.deviceTypeIdentifier ?? "",
+                name: safari.device?.name?.replace(/^Device Lab — /, "") ?? "",
+                runtime: safari.device?.runtimeName ?? "",
+                width: active.viewport.width, height: active.viewport.height,
+            });
+        }
         return {
             ...(image ? { image: image.toString("base64") } : {}), safari: true,
             width: active.viewport.width, height: active.viewport.height,
             url: active.config.url, generation: active.generation, mode: "ios",
+            device: active.device,
         };
     }
     switch (input.action) {
         case "frame": {
             for (let attempt = 0; ; attempt++) {
                 try {
-                    return { ...await capture(page, session, input.image !== false), generation: active.generation };
+                    return {
+                        ...await capture(page, session, input.image !== false),
+                        device: active.device, generation: active.generation,
+                    };
                 } catch (error) {
                     if (attempt >= 2 || !/context was destroyed|navigation|navigating|capture screenshot/i.test(error.message)) throw error;
                     await page.waitForLoadState("domcontentloaded");
@@ -255,8 +277,20 @@ async function handle(input) {
     }
 }
 
-async function capture(page, session, includeImage = true) {
-    const image = includeImage
+async function saveScreenshot(base, png) {
+    for (let attempt = 0; attempt < 20; attempt++) {
+        const name = attempt ? base.replace(/\.png$/, ` ${attempt + 1}.png`) : base;
+        try {
+            await writeFile(join(downloads, name), png, { flag: "wx", mode: 0o600 });
+            return name;
+        } catch (error) {
+            if (error.code !== "EEXIST") throw error;
+        }
+    }
+    throw Error("Could not save the screenshot in Downloads.");
+}
+
+async function capture(page, session, includeImage = true) {    const image = includeImage
         ? await page.screenshot({ type: "jpeg", quality: 85, scale: "css", timeout: 5000 })
         : null;
     const metrics = await page.evaluate(() => window.deviceLabMetrics?.());
