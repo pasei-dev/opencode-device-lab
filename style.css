@@ -101,7 +101,31 @@ main { flex: 1; min-height: 0; display: grid; place-items: center; overflow: hid
 #shell .edge.bottom { left: var(--tile); right: var(--tile); bottom: 0; height: var(--bezel) }
 #shell .edge.left { top: var(--tile); bottom: var(--tile); left: 0; width: var(--bezel) }
 #shell .edge.right { top: var(--tile); bottom: var(--tile); right: 0; width: var(--bezel) }
-#shell .button { position: absolute }
+/* The artwork is the full button seen from the front: the half past the body's
+   edge is the part that shows, and the body paints over the rest. Only the
+   artwork moves, so the pointer never leaves the button it is hovering. */
+#shell .button {
+  position: absolute; padding: 0; margin: 0; border: 0; background: none;
+  pointer-events: auto; cursor: pointer; display: block;
+  -webkit-tap-highlight-color: transparent;
+}
+#shell .button .art {
+  position: absolute; inset: 0; width: 100%; height: 100%; display: block;
+  transition: transform 150ms cubic-bezier(.25,.8,.35,1), filter 150ms linear, opacity 60ms linear;
+}
+#shell .button .down { opacity: 0 }
+#shell .button[data-side="left"] { --out: -5px; --in: 2px }
+#shell .button[data-side="right"] { --out: 5px; --in: -2px }
+/* Hover pushes the button out of the body; a click sinks it, never deeper than
+   the body's edge. */
+#shell .button:hover .art { transform: translateX(var(--out)); filter: brightness(1.9) }
+#shell .button:active .art {
+  transform: translateX(var(--in)); filter: brightness(.9);
+  transition-duration: 60ms;
+}
+#shell .button:active .art.down { opacity: 1 }
+#shell .button:active:has(.down) .art:not(.down) { opacity: 0 }
+#shell .button:focus-visible .art { outline: 2px solid Highlight; outline-offset: 1px }
 #phone[data-chrome="true"] #screen {
   position: relative; z-index: 1; border-radius: 0; background: #000;
   mask-image: var(--mask); mask-size: 100% 100%; mask-repeat: no-repeat;

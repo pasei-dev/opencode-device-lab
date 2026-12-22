@@ -139,6 +139,22 @@ int main(int argc, char **argv) {
             }
             usleep(pause * 1000);
             deliver(end, zero, 2, 2, 0x32, width, height);
+        } else if ([action isEqualToString:@"button"]) {
+            // Hardware buttons carry the consumer-page usages DeviceHub itself
+            // sends; they take the down/up pair like a key. A switch instead
+            // holds a position, so it sends only the edge that selects it.
+            if (argc < 5) fail(@"button needs a usage page and a usage.");
+            uint32_t page = (uint32_t)strtoul(argv[3], NULL, 0);
+            uint32_t usage = (uint32_t)strtoul(argv[4], NULL, 0);
+            NSString *edge = argc > 5 ? [NSString stringWithUTF8String:argv[5]] : nil;
+            if (edge && ![edge isEqualToString:@"down"] && ![edge isEqualToString:@"up"])
+                fail(@"button edge must be down or up.");
+            for (uint32_t operation = 1; operation <= 2; operation++) {
+                if (edge && ((operation == 1) != [edge isEqualToString:@"down"])) continue;
+                ((void (*)(id, SEL, void *, BOOL, dispatch_queue_t, void *))objc_msgSend)(
+                    client, send, key(0x32, page, usage, operation), YES, NULL, NULL);
+                usleep(120000);
+            }
         } else if ([action isEqualToString:@"text"]) {
             if (argc < 4) fail(@"text needs a string.");
             NSString *text = [NSString stringWithUTF8String:argv[3]];

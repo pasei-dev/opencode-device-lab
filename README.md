@@ -44,7 +44,7 @@ Open a session and run:
 | Benchmark | Compare the median of three fresh loads with the previous run at the same settings. |
 | Set up Chromium | Approve the one-time Playwright download required for emulation. |
 | Simulator | One list of installed iOS Simulators, plus **Create Simulator…** for another model. |
-| Preview | The Simulator’s own display, streamed into the panel. Click to tap, type to fill a focused field, scroll to swipe. |
+| Preview | The Simulator’s own display, streamed into the panel. Click to tap, type to fill a focused field, scroll to swipe, and use the frame’s side buttons to press the device’s real volume, mute, and power keys. |
 
 The panel supports navigation, tap, text, keys, scrolling, and PNG captures. Live metrics include TTFB, FCP, LCP, load time, cumulative layout shift, and horizontal overflow. The device frame shows the notch, Dynamic Island, or punch-hole cutout for the selected screen, and the status line names the engine, device, and cutout.
 
@@ -60,7 +60,7 @@ With the session open in OpenCode Desktop, the agent can call `rune_device_lab_o
 {"action":"frame","image":false}
 ```
 
-Preview actions include `frame`, `tap`, `text`, `key`, `scroll`, `back`, `forward`, `reload`, `benchmark`, `screenshot`, and `show`. Frame results omit base64 image data by default; `image: true` returns an MCP image with metrics and navigation metadata. `screenshot` returns a PNG over MCP with its dimensions, URL, generation, mode, and Downloads filename, while preserving the Downloads copy. `frame`, `screenshot`, and `status` also return a `device` descriptor with the screen size, pixel ratio, orientation, cutout geometry, and safe-area insets. Tap coordinates use the frame’s coordinate space, so keep interactive UI clear of the cutout. Preview calls answer within 25 seconds so a slow page can be retried after the panel finishes. The session must be open in Desktop; subagent calls target its open ancestor or sibling session.
+Preview actions include `frame`, `tap`, `text`, `key`, `button`, `scroll`, `back`, `forward`, `reload`, `benchmark`, `screenshot`, and `show`. In iOS Simulator mode, `button` takes a hardware name such as `volume-up`, `volume-down`, `mute`, or `power`. Frame results omit base64 image data by default; `image: true` returns an MCP image with metrics and navigation metadata. `screenshot` returns a PNG over MCP with its dimensions, URL, generation, mode, and Downloads filename, while preserving the Downloads copy. `frame`, `screenshot`, and `status` also return a `device` descriptor with the screen size, pixel ratio, orientation, cutout geometry, and safe-area insets. Tap coordinates use the frame’s coordinate space, so keep interactive UI clear of the cutout. Preview calls answer within 25 seconds so a slow page can be retried after the panel finishes. The session must be open in Desktop; subagent calls target its open ancestor or sibling session.
 
 Native actions control the same pane:
 
@@ -80,7 +80,7 @@ Apple Simulator mode uses the configured Device Lab UDID when `simulator` is omi
 
 Switch to **iOS Simulator**. If a Device Lab Simulator is already configured, the panel selects it and starts real Safari. Otherwise the Simulator picker lists every installed iOS Simulator. **Create Simulator…** in that picker selects a model from Apple’s catalog; an existing Device Lab device for that model is reused instead of duplicated, and a missing compatible runtime downloads only after your confirmation. Installed Simulators and the create action share one list, so there is no second device list to reconcile.
 
-The Simulator runs headless behind the panel: its display surface streams into the pane at the Simulator’s own refresh rate, so clicking the preview taps the device, typing fills the focused field, and scrolling swipes. No Simulator window is needed or opened. A Simulator that Device Lab booted stays booted for five idle minutes after you close the panel, so reopening it skips Safari’s cold start; set `DEVICE_LAB_SIMULATOR_IDLE_SHUTDOWN` to change those seconds. The plugin shuts the device down when OpenCode exits. Device Lab resolves `Simulator.app` under the active Xcode developer directory, any `/Applications/Xcode*.app` bundle, `/Applications`, or `/System/Applications`; on Xcode 27 hosts that ship DeviceHub instead, it opens DeviceHub. Set `DEVICE_LAB_SIMULATOR_APP` to override the app path, or `DEVICE_LAB_DEVELOPER_DIR` to override the Xcode developer directory. The `show` action reports a clear error when neither Apple app is installed.
+The Simulator runs headless behind the panel: its display surface streams into the pane at the Simulator’s own refresh rate, so clicking the preview taps the device, typing fills the focused field, and scrolling swipes. The body is Apple’s own chrome for the model, so the notch, corners, and button placement match the Simulator; a side button lights up and pushes out on hover, sinks when clicked, and sends the device’s real hardware key. No Simulator window is needed or opened. A Simulator that Device Lab booted stays booted for five idle minutes after you close the panel, so reopening it skips Safari’s cold start; set `DEVICE_LAB_SIMULATOR_IDLE_SHUTDOWN` to change those seconds. The plugin shuts the device down when OpenCode exits. Device Lab resolves `Simulator.app` under the active Xcode developer directory, any `/Applications/Xcode*.app` bundle, `/Applications`, or `/System/Applications`; on Xcode 27 hosts that ship DeviceHub instead, it opens DeviceHub. Set `DEVICE_LAB_SIMULATOR_APP` to override the app path, or `DEVICE_LAB_DEVELOPER_DIR` to override the Xcode developer directory. The `show` action reports a clear error when neither Apple app is installed.
 
 Agents can perform the same flow with `configure` mode `ios`, `setup_ios`, and `status`, or use the plugin’s `device_lab_simulators`, `device_lab_install_ios`, and `device_lab_select_ios` tools. The server install tool accepts an Apple `deviceType` identifier and a `download` boolean. It must ask you before passing `download: true`.
 
@@ -102,7 +102,7 @@ Actions run in order, stdout is one JSON object, and the companion starts and st
 ## Limits
 
 - Device emulation uses Chromium, not WebKit. Its measurements are not Safari results.
-- Real Safari supports the iPhone and iPad models in Apple’s device-type catalog when a compatible installed or approved downloadable runtime is available. Tap and text input happen in Apple Simulator.
+- Real Safari supports the iPhone and iPad models in Apple’s device-type catalog when a compatible installed or approved downloadable runtime is available. Tap, typing, keys, and the side buttons go through SimulatorKit’s host HID, so the device sees them as its own input.
 - `show` needs Apple’s Simulator app (bundled with Xcode) or, on Xcode 27 hosts, DeviceHub. The plugin cannot ship either app.
 - Chromium and iOS runtime downloads are large and require explicit approval. Device emulation needs Chromium but no Xcode; real Safari needs an iOS runtime but no Chromium.
 - Benchmark results vary with the host and network. Comparisons require matching settings.

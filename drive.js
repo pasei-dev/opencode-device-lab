@@ -11,10 +11,10 @@ import { nodeBin } from "./runtime.js";
 const here = dirname(fileURLToPath(import.meta.url));
 const profiles = { mini: [375, 812], se: [375, 667], pro: [402, 874], pixel: [412, 915] };
 const downloads = resolve(process.env.DEVICE_LAB_DOWNLOADS || join(homedir(), "Downloads"));
-const actions = ["frame", "tap", "text", "key", "scroll", "back", "forward", "reload", "wait", "benchmark", "screenshot", "show"];
+const actions = ["frame", "tap", "text", "key", "button", "scroll", "back", "forward", "reload", "wait", "benchmark", "screenshot", "show"];
 const empty = new Set(["frame", "back", "forward", "reload", "benchmark", "screenshot", "show"]);
-// Safari in Apple Simulator has no input bridge, so only these travel to iOS mode.
-const safari = new Set(["frame", "wait", "screenshot", "show", "tap", "text", "key", "scroll"]);
+// The Simulator takes its own taps, typing, keys, side buttons and scrolling.
+const safari = new Set(["frame", "wait", "screenshot", "show", "tap", "text", "key", "button", "scroll"]);
 const navigating = new Set(["tap", "text", "key", "scroll", "back", "forward", "reload"]);
 const pause = ms => new Promise(done => setTimeout(done, ms));
 
@@ -39,13 +39,14 @@ Options:
 
 Actions:
   frame, tap {"x":30,"y":40}, text {"text":"mini"}, key {"key":"Enter"},
-  scroll {"dy":-400}, back, forward, reload, wait {"ms":500}, benchmark, screenshot,
-  show. A flat object such as {"action":"tap","x":30,"y":40} works too.
+  button {"name":"volume-up"}, scroll {"dy":-400}, back, forward, reload,
+  wait {"ms":500}, benchmark, screenshot, show. A flat object such as
+  {"action":"tap","x":30,"y":40} works too.
 
 The iOS runtime and its download are optional and only needed for --mode ios.
-Use --simulator with any available device UDID. That mode accepts frame, wait,
-screenshot and show: Safari input happens in Apple Simulator, and benchmarks or
-throttling need --mode emulate.
+Use --simulator with any available device UDID. That mode accepts frame, tap,
+text, key, button, scroll, wait, screenshot and show; benchmarks and throttling
+need --mode emulate.
 
 Output: one JSON object with ok, mode, width, height, results, frame and, with
 --capture, capture.`;
@@ -124,6 +125,13 @@ function shapeOf(name, fields, [width, height]) {
             throw invalid("key needs a name up to 32 characters.");
         return { key };
     }
+    if (name === "button") {
+        const { name: button, ...extra } = fields;
+        if (Object.keys(extra).length) throw invalid(`button takes only name, not ${Object.keys(extra).join(", ")}.`);
+        if (typeof button !== "string" || !button.trim() || button.length > 32)
+            throw invalid("button needs a hardware button name such as mute or volume-up.");
+        return { name: button };
+    }
     if (name === "scroll") {
         const { dy, ...extra } = fields;
         if (Object.keys(extra).length) throw invalid(`scroll takes only dy, not ${Object.keys(extra).join(", ")}.`);
@@ -164,7 +172,7 @@ function action(text, viewport, mode) {
     if (!actions.includes(name)) throw invalid(`Unknown action "${name}". Use ${actions.join(", ")}.`);
     const shape = shapeOf(name, fields, viewport);
     if (mode === "ios" && !safari.has(name))
-        throw invalid(`iOS mode runs frame, tap, text, key, scroll, wait, screenshot and show, so ${name} needs --mode emulate. Benchmarks and throttling need Device emulation.`);
+        throw invalid(`iOS mode runs frame, tap, text, key, button, scroll, wait, screenshot and show, so ${name} needs --mode emulate. Benchmarks and throttling need Device emulation.`);
     if (mode === "emulate" && name === "show") throw invalid("show opens Apple Simulator. Use --mode ios.");
     return { name, fields: shape };
 }

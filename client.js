@@ -107,6 +107,31 @@ function renderChrome() {
     phone.dataset.chrome = String(rich);
     if (!chrome) return;
     phone.style.setProperty("--mask", `url("${chrome.mask}")`);
+    // Buttons sit behind the body so only the part past its edge shows, the way
+    // a phone's own buttons read from the front.
+    for (const button of chrome.buttons ?? []) {
+        if (!button.image) continue;
+        const element = document.createElement("button");
+        element.type = "button";
+        element.className = "button";
+        element.dataset.side = button.side;
+        element.title = button.title;
+        element.setAttribute("aria-label", button.title);
+        element.entry = button;
+        for (const [name, url] of [["art", button.image], ["art down", button.imageDown]]) {
+            if (!url) continue;
+            const image = document.createElement("img");
+            image.src = url;
+            image.className = name;
+            image.alt = "";
+            image.draggable = false;
+            element.append(image);
+        }
+        element.addEventListener("click", () => {
+            if (id) command("button", { name: button.name });
+        });
+        shell.append(element);
+    }
     const base = document.createElement("i");
     base.className = "base";
     shell.append(base);
@@ -124,17 +149,6 @@ function renderChrome() {
         const edge = document.createElement("i");
         edge.className = `edge ${side}`;
         shell.append(edge);
-    }
-    for (const button of chrome.buttons ?? []) {
-        if (!button.image) continue;
-        const image = document.createElement("img");
-        image.src = button.image;
-        image.className = "button";
-        image.dataset.side = button.side;
-        image.alt = "";
-        image.title = button.title;
-        image.entry = button;
-        shell.append(image);
     }
 }
 
@@ -180,13 +194,13 @@ function layout() {
         const scale = (chrome.bezel + (chrome.radius || 0)) * unit / artwork;
         phone.style.setProperty("--bezel", `${chrome.bezel * unit}px`);
         phone.style.setProperty("--tile", `${artwork * scale}px`);
-        for (const image of shell.querySelectorAll(".button")) {
-            const entry = image.entry;
-            image.style.width = `${entry.width * scale}px`;
-            image.style.height = `${entry.height * scale}px`;
-            image.style.top = `${entry.y * scale}px`;
-            if (entry.side === "left") image.style.left = `${-entry.x * scale}px`;
-            else image.style.right = `${-Math.abs(entry.x) * scale}px`;
+        for (const element of shell.querySelectorAll(".button")) {
+            const entry = element.entry;
+            element.style.width = `${entry.width * scale}px`;
+            element.style.height = `${entry.height * scale}px`;
+            element.style.top = `${entry.y * scale}px`;
+            if (entry.side === "left") element.style.left = `${-entry.x * scale}px`;
+            else element.style.right = `${-Math.abs(entry.x) * scale}px`;
         }
     }
     $("#skin").textContent = config.bare ? "Show frame" : "Hide frame";

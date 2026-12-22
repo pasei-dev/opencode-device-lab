@@ -9,7 +9,7 @@ import { resolveSimulator } from "./simulator.js";
 import { developerDirectory, showSimulator } from "./simulator-app.js";
 import { pngDimensions } from "./png.js";
 import { frameScale, startFrames } from "./frames.js";
-import { sendDrag, sendKey, sendTap, sendText } from "./input.js";
+import { sendButton, sendDrag, sendKey, sendTap, sendText } from "./input.js";
 
 const maximum = 32 * 1024 * 1024;
 let active = false;
@@ -195,6 +195,15 @@ export async function openSafari(url, { udid: selected } = {}) {
         text: async ({ text }) => {
             if (closed) throw Error("Simulator session is closed.");
             return sendText({ udid, text, developer, signal });
+        },
+        button: async ({ page, usage, type }) => {
+            if (closed) throw Error("Simulator session is closed.");
+            if (type !== "switch") return sendButton({ udid, page, usage, developer, signal });
+            // Volume and power are momentary; the mute switch holds a position,
+            // so the next click has to select the other one.
+            const muted = await simctl(["spawn", udid, "defaults", "read", "com.apple.springboard", "SBRingerMuted"],
+                { timeout: 15000, signal }).then(value => value.trim() === "1").catch(() => false);
+            return sendButton({ udid, page, usage, edge: muted ? "down" : "up", developer, signal });
         },
         key: async ({ key }) => {
             if (closed) throw Error("Simulator session is closed.");

@@ -809,6 +809,116 @@ test("standalone Simulator automatic cleanup excludes overlapping cancellation",
     assert.deepEqual(errors, []);
 });
 
+test("Apple chrome draws the side buttons behind the body and clicks the real one", { timeout: 60000 }, async t => {
+    const origin = await startCompanion(t);
+    const page = await openPage(t);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.addInitScript(() => {
+        window.deviceLabMessages = [];
+        Object.defineProperty(window, "opencode", { configurable: true, value: {
+            postMessage(message) { window.deviceLabMessages.push(message); },
+        } });
+    });
+    const type = model("iPhone 16 Pro", "iPhone-16-Pro");
+    const installed = fakeDevice(22, "Device Lab — iPhone 16 Pro", type.identifier);
+    const chrome = {
+        mask: "/chrome/phone11/mask.png", bezel: 18, radius: 62, artwork: 110,
+        images: {
+            topLeft: "/chrome/phone11/topLeft.png", topRight: "/chrome/phone11/topRight.png",
+            bottomLeft: "/chrome/phone11/bottomLeft.png", bottomRight: "/chrome/phone11/bottomRight.png",
+            top: "/chrome/phone11/top.png", bottom: "/chrome/phone11/bottom.png",
+            left: "/chrome/phone11/left.png", right: "/chrome/phone11/right.png",
+        },
+        buttons: [
+            { name: "mute", title: "Mute", image: "/chrome/phone11/button-0.png",
+              imageDown: "/chrome/phone11/button-0-down.png", side: "left",
+              x: 8, y: 138, width: 16, height: 32, usagePage: 11, usage: 46 },
+            { name: "power", title: "Sleep/Wake", image: "/chrome/phone11/button-1.png",
+              imageDown: "/chrome/phone11/button-1-down.png", side: "right",
+              x: -8, y: 229, width: 16, height: 64, usagePage: 12, usage: 48 },
+        ],
+    };
+    const requests = await mockApi(page, async input => {
+        if (input.action === "simulators") return { body: {
+            configured: installed.udid, devices: [installed], deviceTypes: [type],
+        } };
+        if (input.action === "run" && input.mode === "ios") return { body: {
+            id: "chrome-run", width: 402, height: 874, mode: "ios",
+        } };
+        if (input.action === "frame" && input.id === "chrome-run") return { body: {
+            image: png, safari: true, width: 1206, height: 2622,
+            url: "http://example.test/", generation: 0,
+            device: {
+                deviceType: type.identifier, name: type.name,
+                points: { width: 402, height: 874 },
+            },
+        } };
+        if (input.action === "chrome") return { body: { chrome } };
+        if (input.action === "button") return { body: { input: "button", name: input.name } };
+        throw Error(`Unexpected API call: ${input.action}`);
+    });
+    await page.goto(`${origin}/#rune`);
+    await page.waitForFunction(() => window.deviceLabMessages.some(message => message.ready));
+    await page.evaluate(config => window.dispatchEvent(new CustomEvent("opencode:message", {
+        detail: { config, run: true },
+    })), {
+        mode: "ios", device: "pro", simulator: installed.udid, cpu: 1, network: "native",
+        landscape: false, bare: false, url: "http://example.test/",
+    });
+    await page.waitForFunction(() => document.querySelectorAll("#shell .button").length === 2);
+    assert.equal(await page.locator("#phone").getAttribute("data-chrome"), "true");
+
+    const order = await page.evaluate(() => {
+        const children = [...document.querySelector("#shell").children];
+        return {
+            base: children.indexOf(document.querySelector("#shell .base")),
+            buttons: [...document.querySelectorAll("#shell .button")].map(button => children.indexOf(button)),
+        };
+    });
+    assert.ok(order.buttons.every(index => index >= 0 && index < order.base),
+        "the body must paint over the buttons so only the part past its edge shows");
+    assert.equal(await page.locator("#shell .button").first().evaluate(button => getComputedStyle(button).clipPath),
+        "none", "the body hides the inboard half; clipping the hit area would break hover");
+
+    const button = page.locator("#shell .button").first();
+    const before = await button.boundingBox();
+    assert.ok(before.width > 0 && before.height > 0, "the mute button has no hit area");
+    assert.equal(await button.evaluate(element => getComputedStyle(element.querySelector(".art.down")).opacity), "0");
+    await page.mouse.move(before.x + 4, before.y + before.height / 2);
+    await page.waitForTimeout(250);
+    const hovered = await button.evaluate(element => ({
+        hover: element.matches(":hover"),
+        clip: getComputedStyle(element).clipPath,
+        transform: getComputedStyle(element.querySelector(".art")).transform,
+        filter: getComputedStyle(element.querySelector(".art")).filter,
+    }));
+    assert.equal(hovered.hover, true, "hover must survive the artwork moving out");
+    const hoverX = Number(/matrix\(1, 0, 0, 1, (-?[\d.]+),/.exec(hovered.transform)?.[1]);
+    assert.ok(hoverX < -1, `hover moves the artwork out, not the hit area: ${hovered.transform}`);
+    assert.notEqual(hovered.filter, "none", "hover brightens the button");
+    const after = await button.boundingBox();
+    assert.deepEqual([after.x, after.y, after.width, after.height], [before.x, before.y, before.width, before.height],
+        "the artwork moves; the pointer target stays put");
+
+    await page.mouse.down();
+    await page.waitForFunction(() => getComputedStyle(document.querySelector("#shell .button .art.down")).opacity === "1");
+    await page.waitForTimeout(200);
+    const pressed = await button.evaluate(element => ({
+        transform: getComputedStyle(element.querySelector(".art")).transform,
+        rest: getComputedStyle(element.querySelector(".art:not(.down)")).opacity,
+    }));
+    const pressX = Number(/matrix\(1, 0, 0, 1, (-?[\d.]+),/.exec(pressed.transform)?.[1]);
+    assert.ok(pressX > 0 && pressX < -hoverX, `a click sinks the artwork toward the body: ${pressed.transform}`);
+    assert.equal(pressed.rest, "0", "the pressed artwork replaces the normal one");
+    await page.mouse.up();
+    await page.waitForFunction(() => document.querySelector("output").textContent.length >= 0);
+    await page.waitForTimeout(150);
+    assert.deepEqual(requests.filter(input => input.action === "button").map(input => input.name), ["mute"],
+        "clicking the pane's mute button must press the Simulator's own button");
+    assert.deepEqual(errors, []);
+});
+
 test("embedded Rune keeps native controls and accepts Simulator UDIDs and actual dimensions", { timeout: 60000 }, async t => {
     const origin = await startCompanion(t);
     const page = await openPage(t);

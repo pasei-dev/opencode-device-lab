@@ -147,6 +147,19 @@ async function run(input) {
     return { id, ...preview.viewport, mode: config.mode, device: active.device };
 }
 
+// Reading Xcode's chrome means plists plus a rasterize per artwork, which is
+// too slow to repeat on every side-button press. Xcode's chrome cannot change
+// while the server runs, so the first answer is the answer.
+const chromeManifests = new Map();
+function chromeFor(deviceType) {
+    if (!chromeManifests.has(deviceType)) {
+        const pending = chromeManifest(deviceType);
+        chromeManifests.set(deviceType, pending);
+        pending.catch(() => chromeManifests.delete(deviceType));
+    }
+    return chromeManifests.get(deviceType);
+}
+
 async function handle(input) {
     if (stopping) throw Error("Device Lab is shutting down.");
     if (input.action === "browserStatus") return browserStatus();
@@ -160,7 +173,7 @@ async function handle(input) {
     if (input.action === "chrome") {
         if (typeof input.deviceType !== "string" || !input.deviceType.trim() || input.deviceType.length > 200)
             throw Error("Invalid Simulator device type.");
-        return { chrome: await chromeManifest(input.deviceType) };
+        return { chrome: await chromeFor(input.deviceType) };
     }
     if (input.action === "installSimulator") {
         if (typeof input.deviceType !== "string") throw Error("Choose a Simulator model.");
@@ -237,8 +250,17 @@ async function handle(input) {
             await safari.key({ key: input.key });
             return { input: "key", key: input.key };
         }
+        if (input.action === "button") {
+            if (typeof input.name !== "string" || !input.name) throw Error("Choose a hardware button.");
+            const manifest = await chromeFor(active.device?.deviceType ?? "");
+            const button = manifest?.buttons?.find(candidate => candidate.name === input.name);
+            if (!button || button.usage === null || button.usagePage === null)
+                throw Error("That button is not available on this Simulator.");
+            await safari.button({ page: button.usagePage, usage: button.usage, type: button.type });
+            return { input: "button", name: input.name };
+        }
         if (input.action !== "frame")
-            throw Error("Use Device emulation for navigation, benchmarks and throttling. The Simulator accepts taps, typing, keys and scrolling.");
+            throw Error("Use Device emulation for navigation, benchmarks and throttling. The Simulator accepts taps, typing, keys, scrolling and its side buttons.");
         const image = input.image === false ? null : await safari.frame();
         let imageSize;
         if (image) {
@@ -264,6 +286,8 @@ async function handle(input) {
         };
     }
     switch (input.action) {
+        case "button":
+            throw Error("Hardware side buttons exist only in iOS Simulator mode.");
         case "frame": {
             for (let attempt = 0; ; attempt++) {
                 try {

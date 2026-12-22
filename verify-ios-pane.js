@@ -359,8 +359,9 @@ async function afterNextFrame(origin, id, operation, label) {
     try {
         await waitForParts(stream, 1, 10000, `${label} initial frame`);
         const previous = stream.parts;
-        await operation();
+        const result = await operation();
         await waitForParts(stream, previous + 1, 20000, `${label} next frame`);
+        return result;
     } finally {
         stream.abort();
         await stream.done;
@@ -526,6 +527,65 @@ async function main() {
         });
         await check("Apple chrome corner", async () => {
             assertChromeAsset(await get(new URL(chrome.images.topLeft, origin)), "Chrome topLeft");
+        });
+        const side = chrome.buttons.find(candidate => candidate.name === "volume-up")
+            ?? chrome.buttons.find(candidate => candidate.image);
+        await check("Apple chrome side button", async () => {
+            assert.ok(side, "Chrome manifest contained no side button artwork.");
+            assert.equal(typeof side.imageDown, "string", `${side.name} had no pressed artwork.`);
+            assert.ok(Number.isInteger(side.usagePage) && Number.isInteger(side.usage),
+                `${side.name} had no HID usage page and usage.`);
+            assertChromeAsset(await get(new URL(side.image, origin)), `${side.name} artwork`);
+            assertChromeAsset(await get(new URL(side.imageDown, origin)), `${side.name} pressed artwork`);
+        });
+        await check("side button press", async () => {
+            const result = await post(origin, { action: "button", id, name: side.name });
+            assert.deepEqual(result, { input: "button", name: side.name });
+        });
+        const toggle = chrome.buttons.find(candidate => candidate.type === "switch"
+            && Number.isInteger(candidate.usagePage) && Number.isInteger(candidate.usage));
+        const ringerMuted = async () => {
+            try {
+                const { stdout } = await exec("/usr/bin/xcrun",
+                    ["simctl", "spawn", udid, "defaults", "read", "com.apple.springboard", "SBRingerMuted"],
+                    { timeout: 30000 });
+                return stdout.trim() === "1";
+            } catch {
+                return false;
+            }
+        };
+        if (toggle) await check("mute switch toggles", async () => {
+            const before = await ringerMuted();
+            await post(origin, { action: "button", id, name: toggle.name });
+            let after = before;
+            for (let attempt = 0; attempt < 10 && after === before; attempt++) {
+                await new Promise(done => setTimeout(done, 200));
+                after = await ringerMuted();
+            }
+            assert.equal(after, !before, "The mute switch did not change the device's ringer state.");
+            await post(origin, { action: "button", id, name: toggle.name });
+            let restored = after;
+            for (let attempt = 0; attempt < 10 && restored === after; attempt++) {
+                await new Promise(done => setTimeout(done, 200));
+                restored = await ringerMuted();
+            }
+            assert.equal(restored, before, "The mute switch did not toggle back to the state it started in.");
+        });
+        await check("side button reaches the device", async () => {
+            // Safari swallows the volume HUD, so the device's own log is the
+            // proof that the host HID arrived as a real hardware key.
+            const page = `0x${side.usagePage.toString(16).toUpperCase()}`;
+            const usage = `0x${side.usage.toString(16).toUpperCase()}`;
+            const pressed = new RegExp(`page:${page} usage:${usage} downEvent:1`);
+            for (let attempt = 0; attempt < 6; attempt++) {
+                const { stdout } = await exec("/usr/bin/xcrun", [
+                    "simctl", "spawn", udid, "log", "show", "--last", "30s",
+                    "--style", "compact", "--predicate", 'process == "backboardd"',
+                ], { timeout: 90000 });
+                if (pressed.test(stdout)) return;
+                await new Promise(done => setTimeout(done, 400));
+            }
+            throw Error(`The device logged no ${side.name} press (${page}/${usage}).`);
         });
     } catch (error) {
         failure = error;

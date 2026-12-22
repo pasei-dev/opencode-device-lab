@@ -41,6 +41,7 @@ function fakeArtwork() {
         if (name === "MASK-1.pdf") return { width: 1125, height: 2436 };
         if (name === "Phone TL.pdf") return { width: 97, height: 97 };
         if (name === "Mute BTN.pdf") return { width: 6, height: 30 };
+        if (name === "Mute BTN Dn.pdf") return { width: 6, height: 30 };
         if (name === "X_Power BTN.pdf") return { width: 7, height: 40 };
         if (name === "Vol BTN.pdf") return { width: 6, height: 36 };
         return { width: 97, height: 97 };
@@ -58,8 +59,8 @@ const phoneManifest = {
         topLeft: "Phone TL", topRight: "Phone TR", bottomLeft: "Phone BL", bottomRight: "Phone BR",
     },
     inputs: [
-        { name: "mute", accessibilityTitle: "Mute", anchor: "left", image: "Mute BTN", offsets: { normal: { x: 8, y: 138 } } },
-        { name: "power", anchor: "right", image: "X_Power BTN", onTop: true, offsets: { normal: { x: -8, y: 229 } } },
+        { name: "mute", type: "switch", accessibilityTitle: "Mute", anchor: "left", image: "Mute BTN", imageDown: "Mute BTN Dn", usagePage: 11, usage: 46, offsets: { normal: { x: 8, y: 138 } } },
+        { name: "power", anchor: "right", image: "X_Power BTN", usagePage: 12, usage: 48, onTop: true, offsets: { normal: { x: -8, y: 229 } } },
     ],
 };
 
@@ -103,8 +104,8 @@ test("describeChrome returns the nine-slice frame with buttons and mask", async 
         topLeft: "Phone TL.pdf", topRight: "Phone TR.pdf", bottomLeft: "Phone BL.pdf", bottomRight: "Phone BR.pdf",
     });
     assert.deepEqual(frame.inputs, [
-        { name: "mute", title: "Mute", anchor: "left", onTop: false, image: "Mute BTN.pdf", offsets: { x: 8, y: 138 } },
-        { name: "power", title: "power", anchor: "right", onTop: true, image: "X_Power BTN.pdf", offsets: { x: -8, y: 229 } },
+        { name: "mute", title: "Mute", type: "switch", anchor: "left", onTop: false, image: "Mute BTN.pdf", imageDown: "Mute BTN Dn.pdf", usagePage: 11, usage: 46, offsets: { x: 8, y: 138 } },
+        { name: "power", title: "power", type: undefined, anchor: "right", onTop: true, image: "X_Power BTN.pdf", imageDown: undefined, usagePage: 12, usage: 48, offsets: { x: -8, y: 229 } },
     ]);
     assert.equal(frame.mask, "MASK-1.pdf");
 });
@@ -155,10 +156,12 @@ test("chromeManifest returns artwork URLs and button geometry", async () => {
         buttons: [
             {
                 name: "mute", title: "Mute", image: "/chrome/phone3/button-0.png",
+                type: "switch", imageDown: "/chrome/phone3/button-0-down.png", usagePage: 11, usage: 46,
                 side: "left", x: 8, y: 138, width: 6, height: 30,
             },
             {
                 name: "power", title: "power", image: "/chrome/phone3/button-1.png",
+                type: null, imageDown: null, usagePage: 12, usage: 48,
                 side: "right", x: -8, y: 229, width: 7, height: 40,
             },
         ],
@@ -232,8 +235,11 @@ test("chromeManifest resolves every image path for four inputs and a mask", asyn
     const manifest = await chromeManifest(deviceType, options);
     assert.equal(manifest.radius, 0);
     assert.equal(manifest.buttons.length, 4);
-    const urls = [manifest.mask, ...Object.values(manifest.images), ...manifest.buttons.map(button => button.image)];
-    assert.equal(urls.length, 13);
+    const urls = [
+        manifest.mask, ...Object.values(manifest.images),
+        ...manifest.buttons.flatMap(button => [button.image, button.imageDown].filter(Boolean)),
+    ];
+    assert.equal(urls.length, 14);
     const assets = new Map();
     for (const url of urls) {
         const name = url.split("/").at(-1).replace(/\.png$/, "");
@@ -243,5 +249,6 @@ test("chromeManifest resolves every image path for four inputs and a mask", asyn
         assets.set(name, asset);
     }
     assert.equal(assets.get("mask").path, `${profiles}/iPhone 13 mini.simdevicetype/Contents/Resources/MASK-1.pdf`);
+    assert.equal(assets.get("button-0-down").path, `${chrome}/phone3.devicechrome/Contents/Resources/Mute BTN Dn.pdf`);
     assert.equal(await chromeAsset("phone3", "../profile", options), null);
 });

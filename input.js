@@ -40,6 +40,13 @@ export async function sendKey({ udid, key, developer, signal }) {
     return run(executable, [udid, "key", key], { developer, signal });
 }
 
+export async function sendButton({ udid, page, usage, edge, developer, signal }) {
+    const executable = await inputHelper();
+    const args = [udid, "button", String(page), String(usage)];
+    if (edge) args.push(edge);
+    return run(executable, args, { developer, signal });
+}
+
 export async function sendDrag({ udid, from, to, width, height, steps, ms, developer, signal }) {
     const executable = await inputHelper();
     const args = [udid, "drag", String(from.x), String(from.y), String(to.x), String(to.y), String(width), String(height)];

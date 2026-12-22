@@ -257,6 +257,8 @@ test("rejects bad URLs, settings and actions before spawning", { timeout: 90000 
         { args: [target, "--action", '{"key":{"key":""}}'], message: /key needs a name/ },
         { args: [target, "--action", '{"screenshot":{"x":1}}'], message: /screenshot takes no fields/ },
         { args: [target, "--action", '{"hover":{}}'], message: /Unknown action "hover"/ },
+        { args: [target, "--action", '{"button":{}}'], message: /button needs a hardware button name/ },
+        { args: [target, "--action", '{"button":{"name":"mute","x":1}}'], message: /button takes only name/ },
         { args: [target, "--action", '{"show":{}}'], message: /show opens Apple Simulator/ },
         { args: [target, "--simulator", "123e4567-e89b-42d3-a456-426614174000"], message: /--simulator requires --mode ios/ },
         { args: [target, "--mode", "ios", "--device", "pro"], message: /Use --simulator <udid>/ },

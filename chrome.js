@@ -136,9 +136,13 @@ async function resolveMatch(match, { chrome = chromeRoot, read = plist } = {}) {
         inputs: (manifest.inputs ?? []).map(input => ({
             name: input.name,
             title: input.accessibilityTitle ?? input.name,
+            type: input.type ?? undefined,
             anchor: input.anchor,
             onTop: !!input.onTop,
             image: input.image ? `${input.image}.pdf` : undefined,
+            imageDown: input.imageDown ? `${input.imageDown}.pdf` : undefined,
+            usagePage: input.usagePage,
+            usage: input.usage,
             offsets: input.offsets?.normal ? { x: input.offsets.normal.x, y: input.offsets.normal.y } : undefined,
         })),
         mask: match.mask ? `${match.mask}.pdf` : undefined,
@@ -165,6 +169,7 @@ function assetPaths(frame) {
     for (const slice of slices) paths.set(slice, join(frame.root, frame.images[slice]));
     frame.inputs.forEach((input, index) => {
         if (input.image && input.offsets) paths.set(`button-${index}`, join(frame.root, input.image));
+        if (input.imageDown) paths.set(`button-${index}-down`, join(frame.root, input.imageDown));
     });
     return paths;
 }
@@ -200,6 +205,10 @@ async function buildManifest(frame, { read = plist, rasterize = rasterizePDF, na
         const { width, height } = await naturalSize(path);
         return {
             name: input.name, title: input.title, image: `${base}/button-${index}.png`,
+            type: input.type ?? null,
+            imageDown: paths.has(`button-${index}-down`) ? `${base}/button-${index}-down.png` : null,
+            usagePage: input.usagePage == null ? null : Number(input.usagePage),
+            usage: input.usage == null ? null : Number(input.usage),
             side: input.anchor, x: input.offsets.x, y: input.offsets.y, width, height,
         };
     }))).filter(Boolean);
