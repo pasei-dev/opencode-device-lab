@@ -227,7 +227,7 @@ async function sourceHashes(root) {
 
 function checkManifest(manifest) {
     assert.equal(manifest.name, "opencode-device-lab");
-    assert.equal(manifest.version, "0.4.0");
+    assert.equal(manifest.version, "0.5.0");
     assert.deepEqual(manifest.exports, {
         ".": "./index.js",
         "./rpc": "./rpc.js",
@@ -594,8 +594,11 @@ async function checkRegistration(installedRoot) {
     assert.match(files.get("plugin.toml"), /contract = "1\.22"/);
     assert.match(files.get("plugin.toml"), /capabilities = \["embeds", "process", "server-rpc"\]/);
     assert.match(files.get("init.js"), /Server\.RpcAsync\("device-lab"/);
+    assert.match(files.get("init.js"), /name: "device_lab_open"/);
+    assert.match(files.get("init.js"), /name: "device_lab_action"/);
+    assert.match(files.get("init.js"), /context\.targetSessionId \|\| context\.sessionId/);
     await saveJson("gui-registration", { directory: bundle.directory, manifest: bundle.manifest, revision: bundle.revision, files: [...files.keys()] });
-    await evidence(`GUI export is registered as device-lab contract 1.22; manifest and init.js match the installed package (${files.size} files)`);
+    await evidence(`GUI export is registered as device-lab contract 1.22 with both agent MCP tools; manifest and init.js match the installed package (${files.size} files)`);
     await createSession();
 }
 

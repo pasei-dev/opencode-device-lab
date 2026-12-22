@@ -858,3 +858,109 @@ test("embedded Rune keeps native controls and accepts Simulator UDIDs and actual
         .includes(input.action)).length, 0, "embedded Rune must leave Chromium status and setup to native controls");
     assert.deepEqual(errors, []);
 });
+
+test("embedded Rune acknowledges agent opens after frames and actions with request IDs", { timeout: 60000 }, async t => {
+    const origin = await startCompanion(t);
+    const page = await openPage(t);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.addInitScript(() => {
+        window.deviceLabMessages = [];
+        Object.defineProperty(window, "opencode", { configurable: true, value: {
+            postMessage(message) { window.deviceLabMessages.push(message); },
+        } });
+    });
+    const runId = "fake-agent-run";
+    const openRequestId = "12345678-1234-1234-1234-123456789012";
+    const actionRequestId = "abcdefab-cdef-abcd-efab-cdefabcdefab";
+    const errorRequestId = "00000000-0000-0000-0000-000000000001";
+    const errorMessage = "Agent action failed.";
+    let releaseFrame = () => {};
+    const frameGate = new Promise(resolve => { releaseFrame = resolve; });
+    t.after(() => releaseFrame());
+    let notifyFrame = () => {};
+    const frameStarted = new Promise(resolve => { notifyFrame = resolve; });
+    let frames = 0;
+    const requests = await mockApi(page, async input => {
+        if (input.action === "run") return { body: {
+            id: runId, width: 375, height: 812, mode: "emulate",
+        } };
+        if (input.action === "frame" && input.id === runId) {
+            frames++;
+            if (frames === 1) {
+                notifyFrame();
+                await frameGate;
+            }
+            return { body: {
+                image: png, safari: false, width: 375, height: 812,
+                url: "http://example.test/", generation: 0,
+                lcp: 1, cls: 0, fcp: 1, ttfb: 1, load: 1, overflow: 0,
+            } };
+        }
+        if (input.action === "tap" || input.action === "text") return { body: {
+            ok: true, action: input.action, id: input.id, x: input.x, y: input.y,
+        } };
+        if (input.action === "fail") return { status: 500, body: { error: errorMessage } };
+        throw Error(`Unexpected API call: ${input.action}`);
+    });
+    await page.goto(`${origin}/#rune`);
+    await page.waitForFunction(() => window.deviceLabMessages.some(message => message.ready));
+    await page.evaluate(detail => window.dispatchEvent(new CustomEvent("opencode:message", { detail })), {
+        config: {
+            mode: "emulate", device: "mini", cpu: 1, network: "native",
+            landscape: false, bare: false, url: "http://example.test/",
+        },
+        run: true,
+        requestId: openRequestId,
+    });
+    await frameStarted;
+    const pending = await page.evaluate(() => window.deviceLabMessages);
+    assert.equal(pending.some(message => message.requestId === openRequestId), false,
+        "open must not be acknowledged before its first frame");
+    assert.ok(pending.some(message => message.busy === true));
+
+    releaseFrame();
+    await page.waitForFunction(requestId => window.deviceLabMessages.some(message => message.requestId === requestId),
+        openRequestId);
+    await page.waitForSelector("#frame:not([hidden])");
+    const openedReports = await page.evaluate(() => window.deviceLabMessages);
+    const frameReportIndex = openedReports.findIndex(message => message.busy === false && message.generation === 0);
+    const openReportIndex = openedReports.findIndex(message => message.requestId === openRequestId);
+    assert.ok(frameReportIndex >= 0);
+    assert.ok(openReportIndex > frameReportIndex, "open acknowledgement must follow the frame report");
+    assert.deepEqual(openedReports[openReportIndex], {
+        requestId: openRequestId,
+        result: { id: runId, width: 375, height: 812, mode: "emulate" },
+    });
+
+    await page.evaluate(detail => window.dispatchEvent(new CustomEvent("opencode:message", { detail })), {
+        action: "tap",
+        fields: { x: 30, y: 40, id: "field-run", action: "text" },
+        requestId: actionRequestId,
+    });
+    await page.waitForFunction(requestId => window.deviceLabMessages.some(message => message.requestId === requestId),
+        actionRequestId);
+    const tap = requests.find(input => input.action === "tap");
+    assert.ok(tap);
+    assert.equal(tap.id, runId);
+    assert.equal(tap.x, 30);
+    assert.equal(tap.y, 40);
+    const actionReport = await page.evaluate(requestId => window.deviceLabMessages.find(message =>
+        message.requestId === requestId), actionRequestId);
+    assert.deepEqual(actionReport, {
+        requestId: actionRequestId,
+        result: { ok: true, action: "tap", id: runId, x: 30, y: 40 },
+    });
+
+    await page.evaluate(detail => window.dispatchEvent(new CustomEvent("opencode:message", { detail })), {
+        action: "fail", fields: {}, requestId: errorRequestId,
+    });
+    await page.waitForFunction(requestId => window.deviceLabMessages.some(message => message.requestId === requestId),
+        errorRequestId);
+    const errorReport = await page.evaluate(requestId => window.deviceLabMessages.find(message =>
+        message.requestId === requestId), errorRequestId);
+    assert.deepEqual(errorReport, { requestId: errorRequestId, error: errorMessage });
+    assert.ok(await page.evaluate(message => window.deviceLabMessages.some(report =>
+        report.commandError === message), errorMessage));
+    assert.deepEqual(errors, []);
+});

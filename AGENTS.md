@@ -25,7 +25,7 @@ OpenCode suppresses package lifecycle scripts, and Git preparation can run an in
 
 ## Drive a page as an agent
 
-Use the one-shot driver; do not leave a manual server running. Actions run in order, navigation waits for a stable frame, the final frame is always returned, and stdout is one JSON object.
+For a one-shot headless run, use the driver; do not leave a manual server running. Actions run in order, navigation waits for a stable frame, the final frame is always returned, and stdout is one JSON object. To drive the visible Desktop panel instead, call `rune_device_lab_open` and then `rune_device_lab_action` from a session open in Desktop; these window MCP tools reuse the same session companion and embed.
 
 ```sh
 node drive.js http://127.0.0.1:3000 \
@@ -40,7 +40,7 @@ node drive.js http://127.0.0.1:3000 \
 
 Run `node drive.js --help` for every option and action. It supports frames, tap, text, keys, scroll, back/forward, reload, waits, benchmarks, screenshots and Simulator opening. Use the returned metrics and capture rather than guessing from source. For real Safari, pass `--mode ios --simulator <udid>` with any available installed device. If emulation reports missing Chromium, rerun with `--download-browser` only after explicit approval.
 
-In OpenCode, `/device-lab http://127.0.0.1:3000` opens and loads a panel. **Device emulation** contains the phone presets and CPU/network controls. **Apple Simulator** uses real Safari and requires **Open Simulator** for interaction. The server plugin also registers `device_lab_simulators`, `device_lab_install_ios`, and `device_lab_select_ios` agent tools.
+In OpenCode, `/device-lab http://127.0.0.1:3000` opens and loads a panel. **Device emulation** contains the phone presets and CPU/network controls. **Apple Simulator** uses real Safari and requires **Open Simulator** for interaction. The server plugin also registers `device_lab_simulators`, `device_lab_install_ios`, and `device_lab_select_ios` agent tools. The window plugin registers `device_lab_open` and `device_lab_action` on Desktop's `rune` client MCP server, exposed as `rune_device_lab_open` and `rune_device_lab_action`; open waits for the first visible frame and action drives the same embed with correlated request IDs and a 25-second timeout.
 
 ## Optional Apple Simulator
 
@@ -70,7 +70,7 @@ npm run verify:ios:driver -- --capture "$TMPDIR/device-lab-ios.png"
 
 ## Layout
 
-`index.js` registers the server plugin's RPC methods and agent tools. `rpc.js` defines their shared contract. `runtime.js` owns package-root and Node executable selection. `companion.js` owns package-root companion processes. `browser.js` owns read-only Chromium status and explicitly approved installation. `simulator.js` owns model/runtime inventory, selection and creation. `jobs.js` owns pollable installation jobs. `rune/init.js` owns native controls and panel lifecycle. `client.js` owns the embedded canvas and input. `server.js` owns the local API and companion cleanup. `drive.js` is the agent driver boundary. `ios.js` owns the selected Simulator lease and cleanup. `png.js` validates Safari PNGs and reads their current dimensions. `wir.js` owns temporary Safari tab navigation and load inspection. `scripts/verify-package.js` owns the isolated installed-package gate.
+`index.js` registers the server plugin's RPC methods and agent tools. `rpc.js` defines their shared contract. `runtime.js` owns package-root and Node executable selection. `companion.js` owns package-root companion processes. `browser.js` owns read-only Chromium status and explicitly approved installation. `simulator.js` owns model/runtime inventory, selection and creation. `jobs.js` owns pollable installation jobs. `rune/init.js` owns native controls, panel lifecycle, and the agent-facing window MCP tools. `client.js` owns the embedded canvas, input, and agent result acknowledgements. `server.js` owns the local API and companion cleanup. `drive.js` is the agent driver boundary. `ios.js` owns the selected Simulator lease and cleanup. `png.js` validates Safari PNGs and reads their current dimensions. `wir.js` owns temporary Safari tab navigation and load inspection. `scripts/verify-package.js` owns the isolated installed-package gate.
 
 ## Boundaries
 

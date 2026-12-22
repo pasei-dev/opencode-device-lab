@@ -139,13 +139,14 @@ function lock(value) {
     sync();
 }
 
-function fail(error) {
+function fail(error, requestId) {
     lock(false);
     id = undefined;
     frame.hidden = true;
     $("#idle").hidden = false;
     $("#hint").textContent = "Couldn’t load page";
     report({ error: error.message, busy: false });
+    if (requestId !== undefined) report({ requestId, error: error.message });
 }
 
 const ms = n => n == null ? "—" : n >= 1000 ? `${(n / 1000).toFixed(2)} s` : `${Math.round(n)} ms`;
@@ -159,25 +160,37 @@ let navigating = false;
 let captureRetries = 0;
 let generation;
 let inputQueue = Promise.resolve();
-function command(action, fields = {}) {
+function command(action, fields = {}, requestId) {
     const run = id;
-    if (!run) return;
+    if (!run) {
+        if (requestId !== undefined) report({ requestId, error: "Open a page before running actions." });
+        return;
+    }
     const request = async () => {
-        if (id !== run) return;
+        if (id !== run) {
+            if (requestId !== undefined) report({ requestId, error: "The preview changed before the action ran." });
+            return;
+        }
         const history = action === "back" || action === "forward";
         if (history) navigating = true;
         try {
-            const result = await post({ action, id: run, ...fields });
-            if (id !== run) return;
-            if (action === "screenshot") report({ notice: `Saved ${result.name} in Downloads` });
-            if (action === "benchmark") {
-                if (generation !== result.generation) throw Error("Page changed during the benchmark.");
-                report({ generation, comparison: {
-                    current: format(result.current), previous: result.previous && format(result.previous),
-                } });
+            const result = await post({ ...fields, action, id: run });
+            if (id === run) {
+                if (action === "screenshot") report({ notice: `Saved ${result.name} in Downloads` });
+                if (action === "benchmark") {
+                    if (generation !== result.generation) throw Error("Page changed during the benchmark.");
+                    report({ generation, comparison: {
+                        current: format(result.current), previous: result.previous && format(result.previous),
+                    } });
+                }
+            }
+            if (requestId !== undefined) {
+                if (id === run) report({ requestId, result });
+                else report({ requestId, error: "The preview changed during the action." });
             }
         } catch (error) {
             if (id === run) report({ commandError: error.message });
+            if (requestId !== undefined) report({ requestId, error: error.message });
         } finally {
             if (history) navigating = false;
         }
@@ -185,7 +198,7 @@ function command(action, fields = {}) {
     if (action === "benchmark") return request();
     inputQueue = inputQueue.then(request);
 }
-async function refresh(run) {
+async function refresh(run, opened) {
     if (run !== id) return;
     try {
         const data = await post({ action: "frame", id: run });
@@ -204,16 +217,18 @@ async function refresh(run) {
         generation = data.generation;
         report({ busy: false, generation, url: data.url, back: data.back, forward: data.forward,
             metrics: data.safari ? undefined : format(data) });
+        if (opened && opened.requestId !== undefined)
+            report({ requestId: opened.requestId, result: opened.result });
         setTimeout(() => refresh(run), data.safari ? 750 : 400);
     } catch (error) {
         const capture = /capture screenshot/i.test(error.message);
         if (capture && ++captureRetries >= 3) {
-            if (run === id) fail(error);
+            if (run === id) fail(error, opened?.requestId);
             return;
         }
         if (navigating || capture || /context was destroyed|navigation|navigating/i.test(error.message))
-            return setTimeout(() => refresh(run), 400);
-        if (run === id) fail(error);
+            return setTimeout(() => refresh(run, opened), 400);
+        if (run === id) fail(error, opened?.requestId);
     }
 }
 
@@ -249,8 +264,11 @@ async function loadBrowserStatus() {
     return browserStatusPromise;
 }
 
-async function apply(next, run) {
-    if (busy && run) return;
+async function apply(next, run, requestId) {
+    if (busy && run) {
+        if (requestId !== undefined) report({ requestId, error: "Wait for the current page to finish loading." });
+        return;
+    }
     const changedMode = next.mode && next.mode !== config.mode;
     const changedSimulator = next.simulator !== undefined && next.simulator !== config.simulator;
     if (next.mode === "ios") next = { ...next, cpu: 1, network: "native", landscape: false };
@@ -280,14 +298,16 @@ async function apply(next, run) {
         id = result.id;
         browserRunPending = false;
         updateActualSize(result);
-        refresh(id);
+        refresh(id, { requestId, result: {
+            id: result.id, width: result.width, height: result.height, mode: result.mode,
+        } });
     } catch (error) {
         const missing = standalone && config.mode === "emulate" && error.code === "browser-missing";
         if (missing) {
             browserInstalled = false;
             browserRunPending = true;
         }
-        fail(error);
+        fail(error, requestId);
         if (missing) chromiumStatus(error.message, true);
     }
 }
@@ -720,11 +740,11 @@ if (standalone) {
     const announce = () => window.opencode?.postMessage({ ready: true });
     const handshake = setInterval(announce, 1000);
     window.addEventListener("opencode:message", ({ detail }) => {
-        if (detail.action) return command(detail.action);
+        if (detail.action) return command(detail.action, detail.fields, detail.requestId);
         if (detail.canvas) document.documentElement.style.setProperty("--canvas", detail.canvas);
         if (detail.config) {
             clearInterval(handshake);
-            apply(detail.config, detail.run);
+            apply(detail.config, detail.run, detail.requestId);
         }
     });
     announce();

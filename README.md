@@ -47,6 +47,22 @@ Open a session and run:
 
 The panel supports navigation, tap, text, keys, scrolling, and PNG captures. Live metrics include TTFB, FCP, LCP, load time, cumulative layout shift, and horizontal overflow.
 
+### Agent-controlled panel
+
+With the session open in OpenCode Desktop, the agent can call `rune_device_lab_open` with a `url`. It opens the same transient Device Lab panel as the slash command and answers after the first frame is visible. It then calls `rune_device_lab_action` to drive that visible preview; no separate headless browser or simulated typing is involved.
+
+```json
+{"url":"https://example.com","mode":"emulate","device":"mini"}
+```
+
+```json
+{"action":"frame","image":false}
+```
+
+Actions include `frame`, `tap`, `text`, `key`, `scroll`, `back`, `forward`, `reload`, `benchmark`, `screenshot`, and `show`. Frame results omit base64 image data by default; `image: true` returns an MCP image. Calls answer within 25 seconds so a slow page can be retried after the panel finishes. The session must be open in Desktop; subagent calls target its open ancestor or sibling session.
+
+These tools never download Chromium or an iOS runtime. Apple Simulator mode uses the configured Device Lab UDID when `simulator` is omitted or empty; an explicit UDID selects that installed device. Downloads still require the separate setup flows below.
+
 ## Optional real Safari
 
 Choose **Apple Simulator → Set up iOS**, select a model from Apple’s device-type catalog, and confirm. The catalog remains available when no runtime is installed. Device Lab creates and selects a Simulator with that model. If a compatible runtime is missing, Apple’s large iOS runtime downloads only after your confirmation. Installed Simulators appear in the panel’s Simulator selector.
@@ -55,9 +71,9 @@ Agents can use the plugin’s `device_lab_simulators`, `device_lab_install_ios`,
 
 Safari input happens in Apple Simulator. Metrics, benchmarks, CPU throttling, and network throttling remain emulation-only. The OpenCode server and Desktop app must run on the same Mac for Simulator setup and capture.
 
-## Drive it as an agent
+## Drive headlessly from a checkout
 
-From a source checkout, the companion driver accepts an installed Simulator UDID:
+From a source checkout, the one-shot companion driver accepts an installed Simulator UDID:
 
 ```sh
 node drive.js https://example.com \

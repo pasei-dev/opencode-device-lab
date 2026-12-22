@@ -13,9 +13,15 @@ module.exports = plugin.defineWindow((ctx) => {
     const changed = ctx.CreateSignal();
     const panels = new Map();
     const pending = new Map();
+    const agentRequests = new Map();
     const startupGenerations = new Map();
+    let agentRequestSequence = 0;
+    let disposed = false;
     const Process = ctx.GetService("Process");
     const Toast = ctx.GetService("Toast");
+    const agentActions = [
+        "frame", "tap", "text", "key", "scroll", "back", "forward", "reload", "benchmark", "screenshot", "show",
+    ];
     const devices = [
         { value: "mini", label: "iPhone 13 mini" },
         { value: "se", label: "iPhone SE" },
@@ -47,9 +53,52 @@ module.exports = plugin.defineWindow((ctx) => {
 
     const missingJob = error => error.code === "job-not-found";
 
+    function settleAgentRequest(requestId, error, value) {
+        const request = agentRequests.get(requestId);
+        if (!request) return false;
+        agentRequests.delete(requestId);
+        if (request.timer) task.cancel(request.timer);
+        request.timer = undefined;
+        const state = panels.get(request.sessionId);
+        if (state?.agentRequest === requestId) state.agentRequest = "";
+        if (error) request.reject(error);
+        else request.resolve(value);
+        return true;
+    }
+
+    function failAgentRequests(sessionId, error) {
+        for (const [requestId, request] of agentRequests) {
+            if (request.sessionId === sessionId) settleAgentRequest(requestId, error);
+        }
+    }
+
+    function agentRequestPending(sessionId) {
+        for (const request of agentRequests.values()) if (request.sessionId === sessionId) return true;
+        return false;
+    }
+
+    function beginAgentRequest(sessionId) {
+        if (disposed) throw Error("Device Lab is shutting down.");
+        const requestId = `agent-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${++agentRequestSequence}`;
+        const request = { sessionId, timer: undefined };
+        request.response = new Promise((resolve, reject) => {
+            Object.assign(request, { resolve, reject });
+            agentRequests.set(requestId, request);
+            request.timer = task.delay(25, () => {
+                request.timer = undefined;
+                settleAgentRequest(requestId,
+                    Error("Device Lab is still working. Retry after the visible panel finishes."));
+            });
+        });
+        const state = panels.get(sessionId);
+        if (state) state.agentRequest = requestId;
+        return { requestId, response: request.response };
+    }
+
     function send(state, run) {
         const ok = Embeds.PostMessage(state.embed, {
             config: state.config, run, canvas: Theme.Resolve("bg-weak"),
+            ...(run && state.agentRequest ? { requestId: state.agentRequest } : {}),
         });
         if (ok && run) {
             state.busy = true;
@@ -61,8 +110,10 @@ module.exports = plugin.defineWindow((ctx) => {
         if (!ok) {
             state.ready = false;
             state.message = "Connection lost";
+            if (state.agentRequest) settleAgentRequest(state.agentRequest, Error("Device Lab panel connection was lost."));
         }
         changed.Fire();
+        return ok;
     }
 
     Theme.Changed.Connect(() => {
@@ -73,6 +124,13 @@ module.exports = plugin.defineWindow((ctx) => {
     Embeds.Message.Connect((id, message) => {
         for (const state of panels.values()) {
             if (state.embed !== id || !message) continue;
+            if (message.requestId) {
+                if (state.agentRequest !== message.requestId) continue;
+                settleAgentRequest(message.requestId,
+                    message.error ? Error(String(message.error)) : null, message.result ?? {});
+                changed.Fire();
+                return;
+            }
             if (message.ready) {
                 state.ready = true;
                 state.busy = false;
@@ -126,6 +184,7 @@ module.exports = plugin.defineWindow((ctx) => {
             if (status.status === "error" || status.status === "unavailable") {
                 state.ready = false;
                 state.message = "Companion offline";
+                failAgentRequests(state.sessionId, Error(state.message));
                 changed.Fire();
             }
         }
@@ -146,6 +205,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function dispose(sessionId) {
+        failAgentRequests(sessionId, Error("Device Lab panel closed."));
         const state = panels.get(sessionId);
         panels.delete(sessionId);
         pending.delete(sessionId);
@@ -163,7 +223,10 @@ module.exports = plugin.defineWindow((ctx) => {
         stopPanelCompanion(state);
     }
     ctx.Disposing.Connect(() => {
+        disposed = true;
         for (const sessionId of panels.keys()) dispose(sessionId);
+        for (const requestId of [...agentRequests.keys()])
+            settleAgentRequest(requestId, Error("Device Lab is shutting down."));
     });
 
     async function openEmbed(state, origin) {
@@ -178,6 +241,7 @@ module.exports = plugin.defineWindow((ctx) => {
         } catch (error) {
             if (panels.get(state.sessionId) !== state) return;
             state.message = error.message || String(error);
+            failAgentRequests(state.sessionId, error);
             stopPanelCompanion(state);
         }
         changed.Fire();
@@ -206,19 +270,25 @@ module.exports = plugin.defineWindow((ctx) => {
             state.ready = false;
             state.testing = false;
             state.message ||= "Companion stopped. Check Node and Playwright.";
+            failAgentRequests(state.sessionId, Error(state.message));
             changed.Fire();
         });
     }
 
     function connect(sessionId) {
         if (panels.has(sessionId)) return;
-        const address = pending.get(sessionId) || "";
+        const request = pending.get(sessionId);
+        const address = typeof request === "string" ? request : request?.config?.url || "";
         pending.delete(sessionId);
         const startupGeneration = (startupGenerations.get(sessionId) ?? 0) + 1;
         startupGenerations.set(sessionId, startupGeneration);
         const state = {
             sessionId, embed: "", message: "", editor: ctx.CreateEditor(address),
-            config: { mode: "emulate", device: "mini", simulator: "", cpu: 1, network: "native", landscape: false, bare: false, url: address },
+            config: {
+                mode: "emulate", device: "mini", simulator: "", cpu: 1, network: "native", landscape: false, bare: false,
+                ...(request && typeof request === "object" ? request.config : {}), url: address,
+            },
+            agentRequest: request && typeof request === "object" ? request.requestId || "" : "",
             simulators: [], deviceTypes: [], inventoryGeneration: 0,
             installing: false, installCancelling: false, installJob: "", cancelled: false, installGeneration: 0,
             browserInstalled: null, browserInstalling: false, browserCancelling: false, browserJob: "", browserCancelled: false, browserGeneration: 0, rpc: false,
@@ -244,15 +314,165 @@ module.exports = plugin.defineWindow((ctx) => {
                     } catch (error) {
                         if (panels.get(sessionId) !== state) return;
                         state.message = error.message || String(error);
+                        failAgentRequests(sessionId, error);
                         changed.Fire();
                     }
                 });
             }
         } catch (error) {
             state.message = error.message || String(error);
+            failAgentRequests(sessionId, error);
         }
         changed.Fire();
     }
+
+    function openPanel(sessionId, config, requestId = "") {
+        let state = panels.get(sessionId);
+        if (requestId && state && !state.ready && state.message) {
+            dispose(sessionId);
+            state = undefined;
+        }
+        if (!state) {
+            pending.set(sessionId, { config, requestId });
+            Layout.OpenPanel("simulation", { sessionId });
+            if (requestId) connect(sessionId);
+            return;
+        }
+        Object.assign(state.config, config);
+        state.editor.SetText(state.config.url);
+        if (requestId) state.agentRequest = requestId;
+        if (state.ready) send(state, !!state.config.url);
+        else changed.Fire();
+    }
+
+    async function agentOpen(args, context) {
+        const sessionId = context.targetSessionId || context.sessionId;
+        if (!sessionId || typeof args.url !== "string" || !args.url.trim() || args.url.length > 2048)
+            throw Error("Device Lab requires a session and a page URL of at most 2048 characters.");
+        const config = {
+            mode: args.mode ?? "emulate",
+            device: args.device ?? "mini",
+            cpu: args.cpu ?? 1,
+            network: args.network ?? "native",
+            landscape: args.landscape ?? false,
+            url: args.url.trim(),
+        };
+        if (args.simulator !== undefined) config.simulator = args.simulator;
+        if (!["emulate", "ios"].includes(config.mode) || !["mini", "se", "pro", "pixel"].includes(config.device)
+            || ![1, 4, 6].includes(config.cpu) || !["native", "4g"].includes(config.network)
+            || typeof config.landscape !== "boolean"
+            || config.simulator !== undefined && (typeof config.simulator !== "string" || config.simulator.length > 36))
+            throw Error("Device Lab received invalid preview settings.");
+        if (config.mode === "ios") {
+            if (config.device !== "mini" || config.cpu !== 1 || config.network !== "native" || config.landscape)
+                throw Error("Device presets, throttling, and rotation apply only to Device emulation.");
+            if (!config.simulator) {
+                config.simulator = panels.get(sessionId)?.config.simulator || "";
+                if (!config.simulator) {
+                    const inventory = await rpc("simulators");
+                    const configured = inventory.devices?.find(device =>
+                        device.udid.toUpperCase() === String(inventory.configured).toUpperCase());
+                    if (!configured) throw Error("No Device Lab Simulator is configured. Open Device Lab and choose Set up iOS first.");
+                    config.simulator = configured.udid;
+                }
+            }
+        } else if (config.simulator) {
+            throw Error("A Simulator UDID applies only to Apple Simulator mode.");
+        }
+        const state = panels.get(sessionId);
+        if (agentRequestPending(sessionId) || state?.busy || state?.testing)
+            throw Error("Wait for the current Device Lab run to finish before opening another address.");
+        const request = beginAgentRequest(sessionId);
+        try {
+            openPanel(sessionId, config, request.requestId);
+        } catch (error) {
+            settleAgentRequest(request.requestId, error);
+        }
+        const opened = await request.response;
+        return { sessionId, ...opened };
+    }
+
+    async function agentAction(args, context) {
+        const sessionId = context.targetSessionId || context.sessionId;
+        if (!agentActions.includes(args.action)) throw Error("Unknown Device Lab panel action.");
+        if (args.action === "tap" && (!Number.isFinite(args.x) || !Number.isFinite(args.y)))
+            throw Error("Tap requires finite x and y coordinates.");
+        if (args.action === "text" && (typeof args.text !== "string" || args.text.length > 4096))
+            throw Error("Text action requires text of at most 4096 characters.");
+        if (args.action === "key" && (typeof args.key !== "string" || !args.key || args.key.length > 32))
+            throw Error("Key action requires a key of at most 32 characters.");
+        if (args.action === "scroll" && !Number.isFinite(args.dy)) throw Error("Scroll requires a finite dy.");
+        const state = panels.get(sessionId);
+        if (!state?.ready || !state.embed || !state.live || state.busy || state.testing || agentRequestPending(sessionId))
+            throw Error("Device Lab is not ready. Open the panel and wait for its first frame before running actions.");
+        const fields = {};
+        for (const key of ["x", "y", "text", "key", "dy", "image"])
+            if (args[key] !== undefined) fields[key] = args[key];
+        if (fields.image !== undefined && typeof fields.image !== "boolean")
+            throw Error("Frame image must be a boolean.");
+        if (args.action === "frame") fields.image = fields.image ?? false;
+        const request = beginAgentRequest(sessionId);
+        try {
+            if (!Embeds.PostMessage(state.embed, {
+                action: args.action, fields, requestId: request.requestId,
+            })) throw Error("Device Lab panel connection was lost.");
+            if (args.action === "benchmark") {
+                state.testing = true;
+                changed.Fire();
+            }
+        } catch (error) {
+            state.message = "Connection lost";
+            state.testing = false;
+            settleAgentRequest(request.requestId, error);
+            changed.Fire();
+        }
+        const action = await request.response;
+        if (args.action === "frame" && fields.image && action.image) {
+            const { image, ...metadata } = action;
+            return { text: JSON.stringify({ sessionId, ...metadata }), image,
+                mimeType: action.safari ? "image/png" : "image/jpeg" };
+        }
+        return { sessionId, action: args.action, result: action };
+    }
+
+    ctx.AddMcpTool({
+        name: "device_lab_open",
+        description: "Open the visible Device Lab panel for this session and load a URL. Resolves after the first frame is visible. Use rune_device_lab_action to drive that same panel. Never downloads Chromium or an iOS runtime; Apple Simulator uses the configured device unless a UDID is supplied.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                url: { type: "string", minLength: 1, maxLength: 2048 },
+                mode: { type: "string", enum: ["emulate", "ios"] },
+                device: { type: "string", enum: ["mini", "se", "pro", "pixel"] },
+                simulator: { type: "string", maxLength: 36 },
+                cpu: { type: "number", enum: [1, 4, 6] },
+                network: { type: "string", enum: ["native", "4g"] },
+                landscape: { type: "boolean" },
+            },
+            required: ["url"],
+            additionalProperties: false,
+        },
+        call: agentOpen,
+    });
+    ctx.AddMcpTool({
+        name: "device_lab_action",
+        description: "Drive the visible Device Lab panel opened by rune_device_lab_open: frame, tap, text, key, scroll, back, forward, reload, benchmark, screenshot, or show. Frame omits image data by default; set image=true to receive an MCP image. Safari input stays in Apple Simulator.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                action: { type: "string", enum: agentActions },
+                x: { type: "number" },
+                y: { type: "number" },
+                text: { type: "string", maxLength: 4096 },
+                key: { type: "string", minLength: 1, maxLength: 32 },
+                dy: { type: "number" },
+                image: { type: "boolean" },
+            },
+            required: ["action"],
+            additionalProperties: false,
+        },
+        call: agentAction,
+    });
 
     async function refreshBrowser(state) {
         const status = await rpc("browserStatus");
@@ -772,19 +992,17 @@ module.exports = plugin.defineWindow((ctx) => {
         run: input => {
             const session = Sessions.Routed();
             if (!session) return;
-            Layout.OpenPanel("simulation", { sessionId: session.id });
             const address = input?.trim() || "";
-            if (!address) return;
+            if (!address) {
+                Layout.OpenPanel("simulation", { sessionId: session.id });
+                return;
+            }
             const state = panels.get(session.id);
-            if (!state) return pending.set(session.id, address);
-            if (state.busy || state.testing) {
+            if (state?.busy || state?.testing) {
                 Toast.Info("Device Lab", "Wait for the current run to finish before opening another address.");
                 return;
             }
-            state.editor.SetText(address);
-            state.config.url = address;
-            if (state.ready) send(state, true);
-            else changed.Fire();
+            openPanel(session.id, { url: address });
         },
     });
 });

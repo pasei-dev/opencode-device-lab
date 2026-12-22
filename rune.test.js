@@ -19,6 +19,8 @@ function deferred() {
     return { promise, resolve, reject };
 }
 
+const plain = value => JSON.parse(JSON.stringify(value));
+
 function find(predicate, node) {
     if (!node || typeof node !== "object") return undefined;
     if (predicate(node)) return node;
@@ -58,6 +60,8 @@ function createHarness(options = {}) {
     let panel;
     let command;
     let messageHandler;
+    const mcpTools = new Map();
+    const delays = [];
     let signalVersion = 0;
     let signalReads = 0;
 
@@ -157,6 +161,14 @@ function createHarness(options = {}) {
             waits.push({ ms, ...pending });
             return pending.promise;
         },
+        delay(seconds, callback) {
+            const handle = { seconds, callback, cancelled: false };
+            delays.push(handle);
+            return handle;
+        },
+        cancel(handle) {
+            if (handle) handle.cancelled = true;
+        },
     };
 
     function localRequire(specifier) {
@@ -194,6 +206,7 @@ function createHarness(options = {}) {
         },
         AddPanel(definition) { panel = definition; },
         AddCommand(definition) { command = definition; },
+        AddMcpTool(definition) { mcpTools.set(definition.name, definition); },
         Disposing: { Connect() {} },
     };
     module.exports(ctx);
@@ -254,6 +267,24 @@ function createHarness(options = {}) {
         flush,
         render,
         emitEmbed,
+        mcpTools,
+        delays,
+        callTool(name, args, context = {}) {
+            const tool = mcpTools.get(name);
+            assert.ok(tool, `MCP tool ${name} is registered`);
+            return tool.call(args, {
+                sessionId: "agent-session",
+                targetSessionId: sessionId,
+                directory: "/workspace",
+                ...context,
+            });
+        },
+        expireDelay(index = 0) {
+            const handle = delays[index];
+            assert.ok(handle, `Expected task.delay at index ${index}`);
+            assert.equal(handle.cancelled, false);
+            handle.callback();
+        },
         ready,
         releaseWait,
         method: name => calls.filter(call => call.method === name),
@@ -281,6 +312,108 @@ test("package focus uses local RPC, unwraps the origin, and shows Chromium setup
     assert.ok(h.signalReads() > 0);
     h.emitEmbed({ ready: true });
     assert.ok(find(node => node.name === "embed" && node.args[0]?.embed === "embed-1", h.render()));
+});
+
+test("agent MCP tools open and drive the same visible panel with correlated results", async () => {
+    const h = createHarness();
+    assert.deepEqual([...h.mcpTools.keys()].sort(), ["device_lab_action", "device_lab_open"]);
+    const opening = h.callTool("device_lab_open", { url });
+    let openState = "pending";
+    opening.then(() => { openState = "fulfilled"; }, () => { openState = "rejected"; });
+    assert.deepEqual(plain(h.opened), [{ id: "simulation", props: { sessionId } }]);
+    assert.equal(h.method("companionStart").length, 1, "agent open does not depend on a later focus event");
+    await h.focus();
+    h.emitEmbed({ ready: true });
+    await h.flush();
+
+    const openMessage = h.messages.find(item => item.message.requestId);
+    assert.ok(openMessage, "open request reached the embed");
+    const openRequestId = openMessage.message.requestId;
+    assert.equal(openMessage.message.run, true);
+    assert.equal(openMessage.message.config.url, url);
+    assert.equal(h.method("companionStart")[0].input.sessionId, sessionId, "the routed target owns the companion");
+    h.emitEmbed({ requestId: "late-request", error: "Stale failure" });
+    await h.flush();
+    assert.equal(openState, "pending", "late results are ignored");
+    h.emitEmbed({ busy: false, generation: 0, url, back: false, forward: false });
+    h.emitEmbed({ requestId: openRequestId, result: { id: "run-1", width: 375, height: 812, mode: "emulate" } });
+    assert.deepEqual(plain(await opening), {
+        sessionId, id: "run-1", width: 375, height: 812, mode: "emulate",
+    });
+    assert.equal(h.delays[0].cancelled, true, "a result cancels its timeout");
+
+    const actionPromise = h.callTool("device_lab_action", { action: "tap", x: 30, y: 40 });
+    const actionMessage = h.messages.find(item => item.message.action === "tap");
+    assert.ok(actionMessage, "action reached the same embed");
+    assert.equal(actionMessage.id, openMessage.id);
+    const actionRequestId = actionMessage.message.requestId;
+    assert.deepEqual(plain(actionMessage.message), {
+        action: "tap", fields: { x: 30, y: 40 }, requestId: actionRequestId,
+    });
+    h.emitEmbed({ requestId: actionRequestId, result: { ok: true } });
+    assert.deepEqual(plain(await actionPromise), { sessionId, action: "tap", result: { ok: true } });
+
+    const imagePromise = h.callTool("device_lab_action", { action: "frame", image: true });
+    const imageMessage = h.messages.find(item => item.message.action === "frame");
+    h.emitEmbed({ requestId: imageMessage.message.requestId,
+        result: { image: "cG5n", safari: true, width: 390, height: 844 } });
+    const image = await imagePromise;
+    assert.equal(image.mimeType, "image/png");
+    assert.equal(image.image, "cG5n");
+    assert.deepEqual(JSON.parse(image.text), { sessionId, safari: true, width: 390, height: 844 });
+
+    const failure = h.callTool("device_lab_action", { action: "reload" });
+    const rejection = assert.rejects(failure, /Action failed/);
+    const failureMessage = h.messages.find(item => item.message.action === "reload");
+    h.emitEmbed({ requestId: failureMessage.message.requestId, error: "Action failed" });
+    await rejection;
+});
+
+test("agent actions fail promptly when no visible panel is ready", async () => {
+    const h = createHarness();
+    await assert.rejects(h.callTool("device_lab_action", { action: "unknown" }), /Unknown/);
+    await assert.rejects(h.callTool("device_lab_action", { action: "tap", x: 30 }), /finite x and y/);
+    await assert.rejects(h.callTool("device_lab_action", { action: "frame" }), /not ready/);
+    assert.equal(h.opened.length, 0);
+    assert.equal(h.messages.length, 0);
+});
+
+test("agent requests time out before the Desktop MCP limit and accept a retry", async () => {
+    const h = createHarness();
+    const opening = h.callTool("device_lab_open", { url });
+    const rejection = assert.rejects(opening, /still working/);
+    assert.equal(h.delays[0].seconds, 25);
+    h.expireDelay();
+    await rejection;
+    assert.equal(h.delays[0].cancelled, false, "a firing timeout does not cancel itself");
+
+    const retry = h.callTool("device_lab_open", { url });
+    const retryRejection = assert.rejects(retry, /panel closed/);
+    await h.close();
+    await retryRejection;
+});
+
+test("agent iOS opening uses only the configured Simulator and never starts setup", async () => {
+    const first = { udid: "11111111-1111-1111-1111-111111111111", name: "First" };
+    const configured = { udid: "22222222-2222-2222-2222-222222222222", name: "Configured" };
+    const h = createHarness({ responses: { simulators: () => ({
+        devices: [first, configured], deviceTypes: [], configured: configured.udid,
+    }) } });
+    const opening = h.callTool("device_lab_open", { url, mode: "ios" });
+    await h.flush();
+    await h.focus();
+    h.emitEmbed({ ready: true });
+    await h.flush();
+    const message = h.messages.find(item => item.message.requestId);
+    assert.equal(message.message.config.simulator, configured.udid);
+    assert.equal(message.message.config.device, "mini");
+    assert.equal(message.message.config.cpu, 1);
+    assert.equal(message.message.config.network, "native");
+    assert.equal(h.method("installSimulator").length, 0);
+    assert.equal(h.method("installBrowser").length, 0);
+    const rejection = assert.rejects(opening, /Stop test/);
+    h.emitEmbed({ requestId: message.message.requestId, error: "Stop test" });
+    await rejection;
 });
 
 test("reopening during companion startup leaves the replacement companion running", async () => {
