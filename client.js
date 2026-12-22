@@ -18,6 +18,7 @@ let inventory = { configured: null, devices: [], deviceTypes: [] };
 let inventoryBusy = false;
 let inventoryGeneration = 0;
 let setupBusy = false;
+let setupCancelling = false;
 let setupJob;
 let setupGeneration = 0;
 let selectingSimulator = false;
@@ -25,6 +26,7 @@ let browserInstalled = null;
 let browserStatusBusy = false;
 let browserStatusPromise;
 let browserSetupBusy = false;
+let browserSetupCancelling = false;
 let browserSetupJob;
 let browserSetupGeneration = 0;
 let browserRunPending = false;
@@ -78,14 +80,14 @@ function sync() {
     $("#simulator-model").disabled = locked || inventoryBusy || !inventory.deviceTypes.length;
     $("#setup-simulator").disabled = locked || inventoryBusy || !inventory.deviceTypes.length;
     $("#cancel-simulator-install").hidden = !simulatorControls || !setupBusy;
-    $("#cancel-simulator-install").disabled = busy || selectingSimulator || browserSetupBusy;
+    $("#cancel-simulator-install").disabled = busy || selectingSimulator || browserSetupBusy || setupCancelling;
     const status = $("#simulator-status");
     status.hidden = !simulatorControls || !status.textContent;
     const browserControls = standalone && !ios;
     $("#setup-browser").hidden = !browserControls || browserInstalled !== false || browserSetupBusy;
     $("#setup-browser").disabled = locked || browserStatusBusy;
     $("#cancel-browser-install").hidden = !browserControls || !browserSetupBusy;
-    $("#cancel-browser-install").disabled = busy || setupBusy || selectingSimulator;
+    $("#cancel-browser-install").disabled = busy || setupBusy || selectingSimulator || browserSetupCancelling;
     const browserStatus = $("#browser-status");
     browserStatus.hidden = !browserControls || !browserStatus.textContent;
 }
@@ -128,6 +130,8 @@ async function post(data) {
     }
     return result;
 }
+
+const missingJob = error => error.code === "job-not-found";
 
 function lock(value) {
     busy = value;
@@ -367,7 +371,33 @@ async function chooseSimulator(udid) {
     }
 }
 
+async function finishLateSimulatorCancellation(job) {
+    const generation = setupGeneration;
+    const owns = () => generation === setupGeneration && setupCancelling && !setupJob;
+    if (job?.id) {
+        try {
+            await post({ action: "cancelSimulatorInstall", id: job.id });
+        } catch (error) {
+            if (!owns()) return;
+            if (!missingJob(error)) {
+                setupBusy = true;
+                setupCancelling = false;
+                setupJob = job.id;
+                simulatorError(error);
+                return;
+            }
+        }
+    }
+    if (!owns()) return;
+    setupBusy = false;
+    setupCancelling = false;
+    setupJob = undefined;
+    simulatorStatus("Simulator setup cancelled.");
+    sync();
+}
+
 async function setupSimulator() {
+    if (setupBusy) return;
     const models = $("#simulator-model");
     const deviceType = models.value;
     if (!deviceType) return simulatorError(Error("Choose a Simulator model."));
@@ -375,14 +405,17 @@ async function setupSimulator() {
     if (!window.confirm(`Set up ${name} in Apple Simulator? If a compatible runtime is missing, Apple may download a large iOS runtime. This can use significant network data and disk space.`)) return;
     const generation = ++setupGeneration;
     setupBusy = true;
+    setupCancelling = false;
     setupJob = undefined;
     simulatorStatus("Starting Simulator setup…");
     sync();
     let device;
+    let job;
+    let retainJob = false;
     try {
-        const job = await post({ action: "installSimulator", deviceType, download: true });
+        job = await post({ action: "installSimulator", deviceType, download: true });
         if (generation !== setupGeneration) {
-            await post({ action: "cancelSimulatorInstall", id: job.id }).catch(() => {});
+            await finishLateSimulatorCancellation(job);
             return;
         }
         setupJob = job.id;
@@ -390,44 +423,65 @@ async function setupSimulator() {
         sync();
         for (;;) {
             if (generation !== setupGeneration) return;
-            const current = await post({ action: "simulatorInstall", id: job.id });
+            job = await post({ action: "simulatorInstall", id: job.id });
             if (generation !== setupGeneration) return;
-            if (current.state === "ready") {
-                device = current.device;
+            if (job.state === "ready") {
+                device = job.device;
                 break;
             }
-            if (current.state === "error") throw Error(current.error || "Simulator setup failed.");
+            if (job.state === "error") throw Error(job.error || "Simulator setup failed.");
             await new Promise(resolve => setTimeout(resolve, 150));
         }
         if (!device?.udid) throw Error("Simulator setup returned no device.");
     } catch (error) {
+        if (generation === setupGeneration && !setupCancelling && job?.state === "running" && job.id && !missingJob(error)) {
+            setupCancelling = true;
+            sync();
+            try {
+                await post({ action: "cancelSimulatorInstall", id: job.id });
+            } catch (cancelError) {
+                retainJob = !missingJob(cancelError);
+            }
+        }
         if (generation === setupGeneration) simulatorError(error);
     } finally {
-        if (generation === setupGeneration) {
-            setupBusy = false;
-            setupJob = undefined;
+        if (!job && setupCancelling && !setupJob) await finishLateSimulatorCancellation();
+        else if (generation === setupGeneration) {
+            setupBusy = retainJob;
+            setupCancelling = false;
+            setupJob = retainJob ? job.id : undefined;
             sync();
         }
     }
-    if (device && generation === setupGeneration) await chooseSimulator(device.udid);
+    if (device && generation === setupGeneration && !setupCancelling) await chooseSimulator(device.udid);
 }
 
 async function cancelSimulatorSetup() {
-    if (!setupBusy) return;
+    if (!setupBusy || setupCancelling) return;
     const job = setupJob;
     const generation = ++setupGeneration;
-    setupBusy = false;
-    setupJob = undefined;
-    simulatorStatus(job ? "Cancelling Simulator setup…" : "Simulator setup cancelled.");
+    setupCancelling = true;
+    simulatorStatus("Cancelling Simulator setup…");
     sync();
     if (!job) return;
     try {
         await post({ action: "cancelSimulatorInstall", id: job });
-        if (generation === setupGeneration) simulatorStatus("Simulator setup cancelled.");
     } catch (error) {
-        if (generation === setupGeneration) simulatorError(error);
-    } finally {
-        if (generation === setupGeneration) sync();
+        if (generation !== setupGeneration) return;
+        if (!missingJob(error)) {
+            setupBusy = true;
+            setupCancelling = false;
+            setupJob = job;
+            simulatorError(error);
+            return;
+        }
+    }
+    if (generation === setupGeneration) {
+        setupBusy = false;
+        setupCancelling = false;
+        setupJob = undefined;
+        simulatorStatus("Simulator setup cancelled.");
+        sync();
     }
 }
 
@@ -435,6 +489,32 @@ function browserError(error) {
     const message = error.message || String(error);
     chromiumStatus(message, true);
     report({ error: message, busy: false });
+    sync();
+}
+
+async function finishLateBrowserCancellation(job) {
+    const generation = browserSetupGeneration;
+    const owns = () => generation === browserSetupGeneration && browserSetupCancelling && !browserSetupJob;
+    if (job?.id) {
+        try {
+            await post({ action: "cancelBrowserInstall", id: job.id });
+        } catch (error) {
+            if (!owns()) return;
+            if (!missingJob(error)) {
+                browserSetupBusy = true;
+                browserSetupCancelling = false;
+                browserSetupJob = job.id;
+                browserError(error);
+                return;
+            }
+        }
+    }
+    if (!owns()) return;
+    browserSetupBusy = false;
+    browserSetupCancelling = false;
+    browserSetupJob = undefined;
+    browserRunPending = false;
+    chromiumStatus("Chromium setup cancelled.");
     sync();
 }
 
@@ -446,14 +526,17 @@ async function setupBrowser() {
     browserRunPending = !!url;
     const generation = ++browserSetupGeneration;
     browserSetupBusy = true;
+    browserSetupCancelling = false;
     browserSetupJob = undefined;
     chromiumStatus("Starting Chromium setup…");
     sync();
     let ready = false;
+    let job;
+    let retainJob = false;
     try {
-        const job = await post({ action: "installBrowser", download: true });
+        job = await post({ action: "installBrowser", download: true });
         if (generation !== browserSetupGeneration) {
-            await post({ action: "cancelBrowserInstall", id: job.id }).catch(() => {});
+            await finishLateBrowserCancellation(job);
             return;
         }
         browserSetupJob = job.id;
@@ -461,27 +544,38 @@ async function setupBrowser() {
         sync();
         for (;;) {
             if (generation !== browserSetupGeneration) return;
-            const current = await post({ action: "browserInstall", id: job.id });
+            job = await post({ action: "browserInstall", id: job.id });
             if (generation !== browserSetupGeneration) return;
-            if (current.state === "ready") {
-                if (!current.browser?.installed) throw Error("Chromium setup finished but the browser is unavailable.");
+            if (job.state === "ready") {
+                if (!job.browser?.installed) throw Error("Chromium setup finished but the browser is unavailable.");
                 browserInstalled = true;
                 ready = true;
                 break;
             }
-            if (current.state === "error") throw Error(current.error || "Chromium setup failed.");
+            if (job.state === "error") throw Error(job.error || "Chromium setup failed.");
             await new Promise(resolve => setTimeout(resolve, 150));
         }
     } catch (error) {
+        if (generation === browserSetupGeneration && !browserSetupCancelling && job?.state === "running" && job.id && !missingJob(error)) {
+            browserSetupCancelling = true;
+            sync();
+            try {
+                await post({ action: "cancelBrowserInstall", id: job.id });
+            } catch (cancelError) {
+                retainJob = !missingJob(cancelError);
+            }
+        }
         if (generation === browserSetupGeneration) browserError(error);
     } finally {
-        if (generation === browserSetupGeneration) {
-            browserSetupBusy = false;
-            browserSetupJob = undefined;
+        if (!job && browserSetupCancelling && !browserSetupJob) await finishLateBrowserCancellation();
+        else if (generation === browserSetupGeneration) {
+            browserSetupBusy = retainJob;
+            browserSetupCancelling = false;
+            browserSetupJob = retainJob ? job.id : undefined;
             sync();
         }
     }
-    if (ready && generation === browserSetupGeneration) {
+    if (ready && generation === browserSetupGeneration && !browserSetupCancelling) {
         chromiumStatus("Chromium is ready.");
         const retry = browserRunPending && config.mode === "emulate" && config.url.trim();
         browserRunPending = false;
@@ -491,22 +585,32 @@ async function setupBrowser() {
 }
 
 async function cancelBrowserSetup() {
-    if (!browserSetupBusy) return;
+    if (!browserSetupBusy || browserSetupCancelling) return;
     const job = browserSetupJob;
     const generation = ++browserSetupGeneration;
-    browserSetupBusy = false;
-    browserSetupJob = undefined;
+    browserSetupCancelling = true;
     browserRunPending = false;
-    chromiumStatus(job ? "Cancelling Chromium setup…" : "Chromium setup cancelled.");
+    chromiumStatus("Cancelling Chromium setup…");
     sync();
     if (!job) return;
     try {
         await post({ action: "cancelBrowserInstall", id: job });
-        if (generation === browserSetupGeneration) chromiumStatus("Chromium setup cancelled.");
     } catch (error) {
-        if (generation === browserSetupGeneration) browserError(error);
-    } finally {
-        if (generation === browserSetupGeneration) sync();
+        if (generation !== browserSetupGeneration) return;
+        if (!missingJob(error)) {
+            browserSetupBusy = true;
+            browserSetupCancelling = false;
+            browserSetupJob = job;
+            browserError(error);
+            return;
+        }
+    }
+    if (generation === browserSetupGeneration) {
+        browserSetupBusy = false;
+        browserSetupCancelling = false;
+        browserSetupJob = undefined;
+        chromiumStatus("Chromium setup cancelled.");
+        sync();
     }
 }
 

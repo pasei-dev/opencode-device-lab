@@ -13,7 +13,7 @@ Run from `device-lab/`.
 | Test | `npm test` |
 | Driver help | `node drive.js --help` |
 | Standalone browser UI | `npm start` |
-| Rune smoke | `sh ../scripts/rune-plugin-smoke.sh /Applications/OpenCode.app/Contents/MacOS/OpenCode rune` |
+| Rune smoke | `PATH="$PWD/node_modules/.bin:$PATH" sh ../scripts/rune-plugin-smoke.sh /Applications/OpenCode.app/Contents/MacOS/OpenCode rune` |
 | Same-URL Safari | `npm run verify:ios:reload` |
 | Interrupted Safari | `npm run verify:ios:shutdown` |
 | Verifier parser tests | `python3 scripts/verify-headless-recovery.test.py` |

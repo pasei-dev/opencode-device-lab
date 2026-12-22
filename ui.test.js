@@ -302,8 +302,10 @@ test("standalone Chromium cancellation before the start response cancels the lat
     assert.ok(await page.locator("#cancel-browser-install").isVisible());
     assert.ok(await page.locator("#cancel-browser-install").isEnabled(), "cancel must work before a job ID arrives");
     await page.locator("#cancel-browser-install").click();
-    await page.waitForFunction(() => document.querySelector("#browser-status").textContent === "Chromium setup cancelled.");
-    assert.ok(await page.locator("#setup-browser").isEnabled());
+    await page.waitForFunction(() => document.querySelector("#browser-status").textContent === "Cancelling Chromium setup…");
+    assert.ok(await page.locator("#setup-browser").isHidden());
+    assert.ok(await page.locator("#cancel-browser-install").isDisabled());
+    assert.ok(await page.locator("#mode").isDisabled());
     assert.equal(requests.filter(input => input.action === "cancelBrowserInstall").length, 0);
 
     const lateCancel = page.waitForResponse(response => response.url().endsWith("/api")
@@ -316,7 +318,139 @@ test("standalone Chromium cancellation before the start response cancels the lat
     assert.equal(requests.find(input => input.action === "installBrowser").download, true);
     assert.equal(requests.filter(input => input.action === "browserInstall").length, 0, "late start must not begin polling");
     assert.equal(requests.filter(input => input.action === "run").length, 0, "cancellation must clear the pending retry");
-    assert.equal(await page.locator("#browser-status").textContent(), "Chromium setup cancelled.");
+    await page.waitForFunction(() => document.querySelector("#browser-status").textContent === "Chromium setup cancelled.");
+    assert.ok(await page.locator("#setup-browser").isEnabled());
+    assert.ok(await page.locator("#mode").isEnabled());
+    assert.deepEqual(errors, []);
+});
+
+test("standalone Chromium late cleanup stays owned through failure, retry, and expiry", { timeout: 60000 }, async t => {
+    const origin = await startCompanion(t);
+    const page = await openPage(t);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    let releaseStart = () => {};
+    const startGate = new Promise(resolve => { releaseStart = resolve; });
+    let releaseLateCancel = () => {};
+    const lateCancelGate = new Promise(resolve => { releaseLateCancel = resolve; });
+    let releaseRetryCancel = () => {};
+    const retryCancelGate = new Promise(resolve => { releaseRetryCancel = resolve; });
+    t.after(() => { releaseStart(); releaseLateCancel(); releaseRetryCancel(); });
+    let notifyStart = () => {};
+    const startStarted = new Promise(resolve => { notifyStart = resolve; });
+    let notifyLateCancel = () => {};
+    const lateCancelStarted = new Promise(resolve => { notifyLateCancel = resolve; });
+    let notifyRetryCancel = () => {};
+    const retryCancelStarted = new Promise(resolve => { notifyRetryCancel = resolve; });
+    const requests = await mockApi(page, async input => {
+        if (input.action === "browserStatus") return { body: { installed: false } };
+        if (input.action === "installBrowser") {
+            notifyStart();
+            await startGate;
+            return { body: { id: "late-browser-job", state: "running" } };
+        }
+        if (input.action === "cancelBrowserInstall") {
+            if (requests.filter(item => item.action === "cancelBrowserInstall").length === 1) {
+                notifyLateCancel();
+                await lateCancelGate;
+                return { status: 500, body: { error: "Late cancellation failed." } };
+            }
+            notifyRetryCancel();
+            await retryCancelGate;
+            return { status: 400, body: { error: "Chromium installation job not found.", code: "job-not-found" } };
+        }
+        throw Error(`Unexpected API call: ${input.action}`);
+    });
+    await page.goto(origin);
+    await page.locator("#setup-browser").waitFor({ state: "visible" });
+    page.once("dialog", async dialog => dialog.accept());
+    await page.locator("#setup-browser").click();
+    await startStarted;
+    await page.locator("#cancel-browser-install").click();
+    await page.waitForFunction(() => document.querySelector("#browser-status").textContent === "Cancelling Chromium setup…");
+
+    releaseStart();
+    await lateCancelStarted;
+    assert.ok(await page.locator("#cancel-browser-install").isDisabled());
+    assert.ok(await page.locator("#mode").isDisabled());
+    releaseLateCancel();
+    await page.waitForFunction(() => document.querySelector("#browser-status").textContent === "Late cancellation failed.");
+    assert.ok(await page.locator("#cancel-browser-install").isEnabled());
+    assert.ok(await page.locator("#mode").isDisabled());
+    assert.ok(await page.locator("#setup-browser").isHidden());
+
+    await page.locator("#cancel-browser-install").click();
+    await retryCancelStarted;
+    assert.ok(await page.locator("#cancel-browser-install").isDisabled());
+    assert.ok(await page.locator("#mode").isDisabled());
+    releaseRetryCancel();
+    await page.waitForFunction(() => document.querySelector("#browser-status").textContent === "Chromium setup cancelled.");
+    assert.ok(await page.locator("#setup-browser").isEnabled());
+    assert.ok(await page.locator("#mode").isEnabled());
+    assert.deepEqual(requests.filter(input => input.action === "cancelBrowserInstall").map(input => input.id),
+        ["late-browser-job", "late-browser-job"]);
+    assert.equal(requests.filter(input => input.action === "browserInstall").length, 0);
+    assert.equal(requests.filter(input => input.action === "run").length, 0);
+    assert.deepEqual(errors, []);
+});
+
+test("standalone Chromium automatic cleanup excludes overlapping cancellation", { timeout: 60000 }, async t => {
+    const origin = await startCompanion(t);
+    const page = await openPage(t);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const jobId = "fake-polling-browser-job";
+    const message = "Chromium polling failed.";
+    let releaseCancel = () => {};
+    const cancelGate = new Promise(resolve => { releaseCancel = resolve; });
+    t.after(() => releaseCancel());
+    let notifyCancel = () => {};
+    const cancelStarted = new Promise(resolve => { notifyCancel = resolve; });
+    const requests = await mockApi(page, async input => {
+        if (input.action === "browserStatus") return { body: { installed: false } };
+        if (input.action === "installBrowser") return { body: { id: jobId, state: "running" } };
+        if (input.action === "browserInstall") return { status: 503, body: { error: message } };
+        if (input.action === "cancelBrowserInstall") {
+            if (requests.filter(item => item.action === "cancelBrowserInstall").length === 1) {
+                notifyCancel();
+                await cancelGate;
+                return { status: 500, body: { error: "Cancellation failed." } };
+            }
+            return { body: { id: jobId, state: "error", error: "Chromium installation cancelled." } };
+        }
+        throw Error(`Unexpected API call: ${input.action}`);
+    });
+    await page.goto(origin);
+    await page.locator("#setup-browser").waitFor({ state: "visible" });
+    page.once("dialog", async dialog => dialog.accept());
+    await page.locator("#setup-browser").click();
+    await cancelStarted;
+    assert.ok(await page.locator("#cancel-browser-install").isDisabled());
+    assert.ok(await page.locator("#mode").isDisabled());
+    await page.evaluate(() => document.querySelector("#cancel-browser-install").click());
+    await page.waitForTimeout(50);
+    assert.equal(requests.filter(input => input.action === "cancelBrowserInstall").length, 1);
+
+    releaseCancel();
+    await page.waitForFunction(message => {
+        const setup = document.querySelector("#setup-browser");
+        const cancel = document.querySelector("#cancel-browser-install");
+        const status = document.querySelector("#browser-status");
+        return status.textContent === message && status.dataset.error === "true"
+            && document.querySelector("output").textContent === message
+            && setup.hidden && setup.disabled && !cancel.hidden && !cancel.disabled
+            && document.querySelector("#mode").disabled;
+    }, message);
+    assert.equal(requests.filter(input => input.action === "browserInstall").length, 1);
+
+    await page.locator("#cancel-browser-install").click();
+    await page.waitForFunction(() => {
+        const setup = document.querySelector("#setup-browser");
+        const cancel = document.querySelector("#cancel-browser-install");
+        return document.querySelector("#browser-status").textContent === "Chromium setup cancelled."
+            && !setup.hidden && !setup.disabled && cancel.hidden && !document.querySelector("#mode").disabled;
+    });
+    assert.deepEqual(requests.filter(input => input.action === "cancelBrowserInstall").map(input => input.id), [jobId, jobId]);
     assert.deepEqual(errors, []);
 });
 
@@ -512,8 +646,10 @@ test("standalone Simulator cancellation before the start response cancels the la
     assert.ok(await page.locator("#cancel-simulator-install").isVisible());
     assert.ok(await page.locator("#cancel-simulator-install").isEnabled(), "cancel must work before a job ID arrives");
     await page.locator("#cancel-simulator-install").click();
-    await page.waitForFunction(() => document.querySelector("#simulator-status").textContent === "Simulator setup cancelled.");
-    assert.ok(await page.locator("#setup-simulator").isEnabled());
+    await page.waitForFunction(() => document.querySelector("#simulator-status").textContent === "Cancelling Simulator setup…");
+    assert.ok(await page.locator("#setup-simulator").isDisabled());
+    assert.ok(await page.locator("#cancel-simulator-install").isDisabled());
+    assert.ok(await page.locator("#mode").isDisabled());
     assert.equal(requests.filter(input => input.action === "cancelSimulatorInstall").length, 0);
 
     const lateCancel = page.waitForResponse(response => response.url().endsWith("/api")
@@ -529,7 +665,132 @@ test("standalone Simulator cancellation before the start response cancels the la
     assert.equal(requests.filter(input => input.action === "simulatorInstall").length, 0, "late start must not begin polling");
     assert.equal(requests.filter(input => input.action === "selectSimulator").length, 0);
     assert.equal(requests.filter(input => input.action === "run").length, 0);
-    assert.equal(await page.locator("#simulator-status").textContent(), "Simulator setup cancelled.");
+    await page.waitForFunction(() => document.querySelector("#simulator-status").textContent === "Simulator setup cancelled.");
+    assert.ok(await page.locator("#setup-simulator").isEnabled());
+    assert.ok(await page.locator("#mode").isEnabled());
+    assert.deepEqual(errors, []);
+});
+
+test("standalone Simulator late cleanup failure retains retry and expiry releases it", { timeout: 60000 }, async t => {
+    const origin = await startCompanion(t);
+    const page = await openPage(t);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const type = model("iPhone 16 Pro", "iPhone-16-Pro");
+    let releaseStart = () => {};
+    const startGate = new Promise(resolve => { releaseStart = resolve; });
+    t.after(() => releaseStart());
+    let notifyStart = () => {};
+    const startStarted = new Promise(resolve => { notifyStart = resolve; });
+    const requests = await mockApi(page, async input => {
+        if (input.action === "browserStatus") return { body: { installed: true } };
+        if (input.action === "simulators") return { body: { configured: null, devices: [], deviceTypes: [type] } };
+        if (input.action === "installSimulator") {
+            notifyStart();
+            await startGate;
+            return { body: { id: "late-simulator-job", state: "running" } };
+        }
+        if (input.action === "cancelSimulatorInstall") {
+            const attempt = requests.filter(item => item.action === "cancelSimulatorInstall").length;
+            return attempt === 1
+                ? { status: 500, body: { error: "Late Simulator cancellation failed." } }
+                : { status: 400, body: { error: "Simulator installation job not found.", code: "job-not-found" } };
+        }
+        throw Error(`Unexpected API call: ${input.action}`);
+    });
+    await page.goto(origin);
+    await page.selectOption("#mode", "ios");
+    await page.waitForFunction(() => {
+        const models = document.querySelector("#simulator-model");
+        return models.options.length === 2 && !models.disabled && !document.querySelector("#setup-simulator").disabled;
+    });
+    await page.selectOption("#simulator-model", type.identifier);
+    page.once("dialog", async dialog => dialog.accept());
+    await page.locator("#setup-simulator").click();
+    await startStarted;
+    await page.locator("#cancel-simulator-install").click();
+    releaseStart();
+    await page.waitForFunction(() => document.querySelector("#simulator-status").textContent === "Late Simulator cancellation failed.");
+    assert.ok(await page.locator("#cancel-simulator-install").isEnabled());
+    assert.ok(await page.locator("#mode").isDisabled());
+
+    await page.locator("#cancel-simulator-install").click();
+    await page.waitForFunction(() => document.querySelector("#simulator-status").textContent === "Simulator setup cancelled.");
+    assert.ok(await page.locator("#setup-simulator").isEnabled());
+    assert.ok(await page.locator("#mode").isEnabled());
+    assert.deepEqual(requests.filter(input => input.action === "cancelSimulatorInstall").map(input => input.id),
+        ["late-simulator-job", "late-simulator-job"]);
+    assert.equal(requests.filter(input => input.action === "simulatorInstall").length, 0);
+    assert.equal(requests.filter(input => input.action === "selectSimulator").length, 0);
+    assert.deepEqual(errors, []);
+});
+
+test("standalone Simulator automatic cleanup excludes overlapping cancellation", { timeout: 60000 }, async t => {
+    const origin = await startCompanion(t);
+    const page = await openPage(t);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const type = model("iPhone 16 Pro", "iPhone-16-Pro");
+    const jobId = "fake-polling-simulator-job";
+    const message = "Simulator polling failed.";
+    let releaseCancel = () => {};
+    const cancelGate = new Promise(resolve => { releaseCancel = resolve; });
+    t.after(() => releaseCancel());
+    let notifyCancel = () => {};
+    const cancelStarted = new Promise(resolve => { notifyCancel = resolve; });
+    const requests = await mockApi(page, async input => {
+        if (input.action === "browserStatus") return { body: { installed: true } };
+        if (input.action === "simulators") return { body: { configured: null, devices: [], deviceTypes: [type] } };
+        if (input.action === "installSimulator") return { body: { id: jobId, state: "running" } };
+        if (input.action === "simulatorInstall") return { status: 503, body: { error: message } };
+        if (input.action === "cancelSimulatorInstall") {
+            if (requests.filter(item => item.action === "cancelSimulatorInstall").length === 1) {
+                notifyCancel();
+                await cancelGate;
+                return { status: 500, body: { error: "Cancellation failed." } };
+            }
+            return { body: { id: jobId, state: "error", error: "Simulator installation cancelled." } };
+        }
+        throw Error(`Unexpected API call: ${input.action}`);
+    });
+    await page.goto(origin);
+    await page.selectOption("#mode", "ios");
+    await page.waitForFunction(() => {
+        const models = document.querySelector("#simulator-model");
+        return models.options.length === 2 && !models.disabled && !document.querySelector("#setup-simulator").disabled;
+    });
+    await page.selectOption("#simulator-model", type.identifier);
+    page.once("dialog", async dialog => dialog.accept());
+    await page.locator("#setup-simulator").click();
+    await cancelStarted;
+    assert.ok(await page.locator("#cancel-simulator-install").isDisabled());
+    assert.ok(await page.locator("#mode").isDisabled());
+    await page.evaluate(() => document.querySelector("#cancel-simulator-install").click());
+    await page.waitForTimeout(50);
+    assert.equal(requests.filter(input => input.action === "cancelSimulatorInstall").length, 1);
+
+    releaseCancel();
+    await page.waitForFunction(message => {
+        const setup = document.querySelector("#setup-simulator");
+        const cancel = document.querySelector("#cancel-simulator-install");
+        const status = document.querySelector("#simulator-status");
+        return status.textContent === message && status.dataset.error === "true"
+            && document.querySelector("output").textContent === message
+            && setup.disabled && !cancel.hidden && !cancel.disabled
+            && document.querySelector("#mode").disabled && document.querySelector("#simulator-model").disabled;
+    }, message);
+    assert.equal(requests.filter(input => input.action === "simulatorInstall").length, 1);
+    assert.equal(requests.filter(input => input.action === "selectSimulator").length, 0);
+
+    await page.locator("#cancel-simulator-install").click();
+    await page.waitForFunction(() => {
+        const setup = document.querySelector("#setup-simulator");
+        const cancel = document.querySelector("#cancel-simulator-install");
+        return document.querySelector("#simulator-status").textContent === "Simulator setup cancelled."
+            && !setup.disabled && cancel.hidden && !document.querySelector("#mode").disabled
+            && !document.querySelector("#simulator-model").disabled;
+    });
+    assert.deepEqual(requests.filter(input => input.action === "cancelSimulatorInstall").map(input => input.id), [jobId, jobId]);
     assert.deepEqual(errors, []);
 });
 

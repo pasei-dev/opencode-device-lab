@@ -636,10 +636,10 @@ async function checkRpcAndBrowserJobs() {
     const beforeInvalid = await readFile(state.simctlLog, "utf8");
     await rpc("installSimulator", {}, 400);
     await rpc("selectSimulator", {}, 400);
-    const missingInstall = await rpc("simulatorInstall", { id: "missing-package-gate-job" }, 500);
-    const missingCancel = await rpc("cancelSimulatorInstall", { id: "missing-package-gate-job" }, 500);
-    assert.equal(missingInstall.body?.type, "rpc.internal");
-    assert.equal(missingCancel.body?.type, "rpc.internal");
+    const missingInstall = await rpc("simulatorInstall", { id: "missing-package-gate-job" }, 400);
+    const missingCancel = await rpc("cancelSimulatorInstall", { id: "missing-package-gate-job" }, 400);
+    assert.equal(missingInstall.body?.type, "job-not-found");
+    assert.equal(missingCancel.body?.type, "job-not-found");
     assert.equal(await readFile(state.simctlLog, "utf8"), beforeInvalid, "invalid Simulator RPCs reached xcrun");
     await evidence("all Simulator RPC routes are registered; inventory is fake/read-only and invalid setup makes no Simulator changes");
 

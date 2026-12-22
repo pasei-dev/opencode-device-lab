@@ -18,6 +18,7 @@ import {
 } from "./browser.js";
 
 const empty = { type: "object", additionalProperties: false };
+const downloadAction = "device_lab.install_ios.download";
 const result = value => ({ content: JSON.stringify(value, null, 2) });
 
 export function createDeviceLabPlugin({
@@ -37,23 +38,45 @@ export function createDeviceLabPlugin({
     stop = stopCompanion,
     stopAll = stopAllCompanions,
 } = {}) {
-    async function installAndWait(input, context) {
-        const job = startInstall(input);
-        return waitInstall(job.id, { signal: context.signal });
-    }
-
     return Plugin.define({
         id: "device-lab",
         async setup(ctx) {
+            const permissionHook = await ctx.permission.hook("evaluate", evaluation => {
+                if (evaluation.action === downloadAction && evaluation.effect !== "deny")
+                    evaluation.effect = "ask";
+            });
+            async function installAndWait(input, context) {
+                if (input.download === true) {
+                    await ctx.permission.assert({
+                        sessionID: context.sessionID,
+                        agent: context.agent,
+                        action: downloadAction,
+                        resources: [input.deviceType],
+                        metadata: { deviceType: input.deviceType },
+                        source: { type: "tool", messageID: context.messageID, id: context.id },
+                    });
+                }
+                const job = startInstall(input);
+                return waitInstall(job.id, { signal: context.signal });
+            }
+            async function jobResult(context, operation) {
+                try {
+                    return await operation();
+                } catch (error) {
+                    if (error.deviceLabCode === "job-not-found")
+                        return context.error("job-not-found", error.message, {});
+                    throw error;
+                }
+            }
             const rpc = await ctx.rpc.register(DeviceLab, {
                 browserStatus: async () => checkBrowser(),
                 installBrowser: async input => startBrowser(input),
-                browserInstall: async input => getBrowserJob(input.id),
-                cancelBrowserInstall: async input => cancelBrowser(input.id),
+                browserInstall: async (input, context) => jobResult(context, () => getBrowserJob(input.id)),
+                cancelBrowserInstall: async (input, context) => jobResult(context, () => cancelBrowser(input.id)),
                 simulators: async (input, context) => inventory({ signal: context.signal }),
                 installSimulator: async input => startInstall(input),
-                simulatorInstall: async input => getInstall(input.id),
-                cancelSimulatorInstall: async input => cancelInstall(input.id),
+                simulatorInstall: async (input, context) => jobResult(context, () => getInstall(input.id)),
+                cancelSimulatorInstall: async (input, context) => jobResult(context, () => cancelInstall(input.id)),
                 selectSimulator: async (input, context) => select({ ...input, signal: context.signal }),
                 companionStart: async (input, context) => start(input.sessionId, { signal: context.signal }),
                 companionStop: async input => {
@@ -101,6 +124,7 @@ export function createDeviceLabPlugin({
             return async () => {
                 await tools.dispose();
                 await rpc.dispose();
+                await permissionHook.dispose();
                 await stopBrowsers();
                 await stopInstalls();
                 await stopAll();

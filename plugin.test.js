@@ -28,9 +28,21 @@ async function within(promise, label) {
     }
 }
 
+function toolContext() {
+    return {
+        signal: new AbortController().signal,
+        sessionID: "session-test",
+        agent: "agent-test",
+        messageID: "message-test",
+        id: "call-test",
+    };
+}
+
 async function createHarness(overrides = {}, events = []) {
     const namespaces = [];
     const tools = new Map();
+    const permissionCalls = [];
+    let permissionEvaluation;
     let definition;
     let handlers;
     const dependencies = {
@@ -52,6 +64,17 @@ async function createHarness(overrides = {}, events = []) {
         ...overrides,
     };
     const ctx = {
+        permission: {
+            async hook(name, callback) {
+                assert.equal(name, "evaluate");
+                permissionEvaluation = callback;
+                return { async dispose() { events.push("permission.dispose"); } };
+            },
+            async assert(input) {
+                permissionCalls.push(input);
+                await overrides.assertPermission?.(input);
+            },
+        },
         rpc: {
             async register(rpcDefinition, rpcHandlers) {
                 definition = rpcDefinition;
@@ -79,7 +102,10 @@ async function createHarness(overrides = {}, events = []) {
     };
     const plugin = createDeviceLabPlugin(dependencies);
     const cleanup = await plugin.setup(ctx);
-    return { plugin, definition, handlers, namespaces, tools, cleanup, events };
+    return {
+        plugin, definition, handlers, namespaces, tools, cleanup, events, permissionCalls,
+        evaluatePermission: evaluation => permissionEvaluation(evaluation),
+    };
 }
 
 test("plugin and RPC registration expose the Device Lab public methods", async () => {
@@ -152,6 +178,25 @@ test("RPC browser install/status/cancel forward download approval and job IDs", 
     assert.deepEqual(calls[0].input, { download: true });
 });
 
+test("RPC job lookups and cancellation expose a typed missing-job error", async () => {
+    const missing = () => {
+        throw Object.assign(Error("Installation job not found."), { deviceLabCode: "job-not-found" });
+    };
+    const harness = await createHarness({
+        getBrowserJob: missing,
+        cancelBrowser: missing,
+        getInstall: missing,
+        cancelInstall: missing,
+    });
+    const context = { error: (type, message, data) => ({ type, message, data }) };
+
+    for (const method of ["browserInstall", "cancelBrowserInstall", "simulatorInstall", "cancelSimulatorInstall"]) {
+        assert.deepEqual(await harness.handlers[method]({ id: "expired-job" }, context), {
+            type: "job-not-found", message: "Installation job not found.", data: {},
+        });
+    }
+});
+
 test("agent registration exposes namespaced object-schema codemode tools", async () => {
     const harness = await createHarness();
 
@@ -184,6 +229,48 @@ test("agent registration exposes namespaced object-schema codemode tools", async
     });
 });
 
+test("agent downloads require host approval before starting a job", async () => {
+    let starts = 0;
+    const harness = await createHarness({
+        startInstall: () => {
+            starts++;
+            return { id: "must-not-start", state: "running" };
+        },
+        assertPermission: async () => { throw Error("approval denied"); },
+    });
+    const input = { deviceType, download: true };
+
+    await assert.rejects(harness.tools.get("install_ios").execute(input, toolContext()), /approval denied/);
+
+    assert.equal(starts, 0);
+    assert.equal(harness.permissionCalls.length, 1);
+    assert.deepEqual(harness.permissionCalls[0], {
+        sessionID: "session-test",
+        agent: "agent-test",
+        action: "device_lab.install_ios.download",
+        resources: [deviceType],
+        metadata: { deviceType },
+        source: { type: "tool", messageID: "message-test", id: "call-test" },
+    });
+    const allowed = { action: "device_lab.install_ios.download", effect: "allow" };
+    await harness.evaluatePermission(allowed);
+    assert.equal(allowed.effect, "ask");
+    const denied = { action: "device_lab.install_ios.download", effect: "deny" };
+    await harness.evaluatePermission(denied);
+    assert.equal(denied.effect, "deny");
+    const unrelated = { action: "read", effect: "allow" };
+    await harness.evaluatePermission(unrelated);
+    assert.equal(unrelated.effect, "allow");
+});
+
+test("agent installation without a download does not request permission", async () => {
+    const harness = await createHarness();
+
+    await harness.tools.get("install_ios").execute({ deviceType, download: false }, toolContext());
+
+    assert.equal(harness.permissionCalls.length, 0);
+});
+
 test("RPC and agent inventory/select forward signals and return public values", async () => {
     const inventory = {
         configured: udid,
@@ -203,7 +290,7 @@ test("RPC and agent inventory/select forward signals and return public values", 
             return selected;
         },
     });
-    const context = { signal: new AbortController().signal };
+    const context = toolContext();
 
     assert.equal(await harness.handlers.simulators({}, context), inventory);
     assert.equal(await harness.handlers.selectSimulator({ udid }, context), selected);
@@ -247,7 +334,7 @@ test("RPC install returns the job view and status/cancel use its ID", async () =
         },
     });
     const input = { deviceType, download: false };
-    const context = { signal: new AbortController().signal };
+    const context = toolContext();
 
     assert.equal(await harness.handlers.installSimulator(input, context), job);
     assert.equal(await harness.handlers.simulatorInstall({ id: job.id }, context), status);
@@ -281,13 +368,15 @@ test("agent install starts then waits with the signal and preserves download app
         },
     });
     const input = { deviceType, download: true };
-    const context = { signal: new AbortController().signal };
+    const context = toolContext();
     const tool = harness.tools.get("install_ios");
 
     assert.deepEqual(await tool.execute(input, context), {
         content: JSON.stringify(device, null, 2),
     });
     assert.deepEqual(calls, ["start", "wait"]);
+    assert.equal(harness.permissionCalls.length, 1);
+    assert.equal(harness.permissionCalls[0].action, "device_lab.install_ios.download");
     assert.equal(startInput, input);
     assert.deepEqual(startInput, { deviceType, download: true });
     assert.equal(waitId, job.id);
@@ -298,7 +387,7 @@ test("agent install starts then waits with the signal and preserves download app
 
 test("companion RPC forwards session/signal and awaits stop", async t => {
     const sessionId = "session-123";
-    const context = { signal: new AbortController().signal };
+    const context = toolContext();
     const stopping = deferred();
     t.after(() => stopping.resolve());
     let startCall;
@@ -351,7 +440,7 @@ test("cleanup disposes registrations, stops browsers then installs, and awaits c
         cleaned = true;
     });
     await within(stopAllStarted.promise, "cleanup stopAll");
-    assert.deepEqual(events, ["tools.dispose", "rpc.dispose", "stopBrowsers", "stopInstalls", "stopAll:start"]);
+    assert.deepEqual(events, ["tools.dispose", "rpc.dispose", "permission.dispose", "stopBrowsers", "stopInstalls", "stopAll:start"]);
     assert.equal(cleaned, false);
 
     stopAllReleased.resolve();
@@ -360,6 +449,7 @@ test("cleanup disposes registrations, stops browsers then installs, and awaits c
     assert.deepEqual(events, [
         "tools.dispose",
         "rpc.dispose",
+        "permission.dispose",
         "stopBrowsers",
         "stopInstalls",
         "stopAll:start",

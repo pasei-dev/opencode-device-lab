@@ -6,7 +6,7 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export function createJobStore(resultKey, install, label) {
     const jobs = new Map();
-    const missing = () => Error(`${label} job not found.`);
+    const missing = () => Object.assign(Error(`${label} job not found.`), { deviceLabCode: "job-not-found" });
 
     function view(job) {
         return {

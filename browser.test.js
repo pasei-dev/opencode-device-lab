@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { stat } from "node:fs/promises";
 import { promisify } from "node:util";
 import test from "node:test";
 import {
     browserInstall,
     browserStatus,
     downloadBrowser,
+    playwrightCli,
     startBrowserInstall,
     waitForBrowserInstall,
 } from "./browser.js";
@@ -17,6 +19,18 @@ function deferred() {
     const promise = new Promise(done => { resolve = done; });
     return { promise, resolve };
 }
+
+test("Playwright CLI resolution supports hoisted dependencies", () => {
+    const cli = playwrightCli(id => {
+        assert.equal(id, "playwright/package.json");
+        return "/hoisted/node_modules/playwright/package.json";
+    });
+    assert.equal(cli, "/hoisted/node_modules/playwright/cli.js");
+});
+
+test("default Playwright CLI resolver points to an existing CLI", async () => {
+    assert.equal((await stat(playwrightCli())).isFile(), true);
+});
 
 test("host and companion resolve the same package-local headless shell", async () => {
     const module = new URL("./browser.js", import.meta.url).href;
@@ -54,6 +68,7 @@ test("browser installation requires explicit approval before status or process c
     let calls = 0;
     const options = {
         status: async () => { calls++; return { installed: false }; },
+        resolveCli: () => { calls++; return "/unused/playwright/cli.js"; },
         run: async () => { calls++; },
     };
     await assert.rejects(downloadBrowser(options), /Explicit Chromium download approval/);
@@ -71,7 +86,8 @@ test("approved installation uses package Node and verifies the headless shell af
         signal: controller.signal,
         root: "/package",
         node: "/node",
-        cli: "/package/playwright-cli.js",
+        resolveCli: () => "/package/playwright-cli.js",
+        checkCli: async path => { assert.equal(path, "/package/playwright-cli.js"); },
         status: async () => ({ installed: ++checks > 1 }),
         run: async (file, args, options) => { calls.push({ file, args, options }); },
     });
@@ -86,11 +102,28 @@ test("approved installation uses package Node and verifies the headless shell af
     assert.equal(calls[0].options.timeout, 30 * 60 * 1000);
 });
 
+test("a missing Playwright CLI rejects before the installer runs", async () => {
+    const calls = [];
+    await assert.rejects(downloadBrowser({
+        download: true,
+        cli: "/missing/playwright/cli.js",
+        status: async () => { calls.push("status"); return { installed: false }; },
+        checkCli: async path => {
+            calls.push(`check:${path}`);
+            throw Object.assign(Error("missing CLI"), { code: "ENOENT" });
+        },
+        run: async () => { calls.push("run"); },
+    }), /missing CLI/);
+    assert.deepEqual(calls, ["status", "check:/missing/playwright/cli.js"]);
+});
+
 test("an existing headless shell does not invoke the installer", async () => {
     let runs = 0;
     const result = await downloadBrowser({
         download: true,
         status: async () => ({ installed: true }),
+        resolveCli: () => { throw Error("CLI resolution must follow the installed-status check"); },
+        checkCli: async () => { throw Error("CLI check must follow the installed-status check"); },
         run: async () => { runs++; },
     });
     assert.deepEqual(result, { installed: true, already: true });

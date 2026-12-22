@@ -8,6 +8,11 @@ const jobInput = {
     required: ["id"],
     additionalProperties: false,
 };
+const jobMethod = () => ({
+    input: jobInput,
+    output,
+    errors: { "job-not-found": { type: "object" } },
+});
 const sessionInput = {
     type: "object",
     properties: { sessionId: { type: "string", minLength: 1, maxLength: 128 } },
@@ -26,8 +31,8 @@ export const DeviceLab = Rpc.define({
     methods: {
         browserStatus: { input: empty, output },
         installBrowser: { input: downloadInput, output },
-        browserInstall: { input: jobInput, output },
-        cancelBrowserInstall: { input: jobInput, output },
+        browserInstall: jobMethod(),
+        cancelBrowserInstall: jobMethod(),
         simulators: { input: empty, output },
         installSimulator: {
             input: {
@@ -41,8 +46,8 @@ export const DeviceLab = Rpc.define({
             },
             output,
         },
-        simulatorInstall: { input: jobInput, output },
-        cancelSimulatorInstall: { input: jobInput, output },
+        simulatorInstall: jobMethod(),
+        cancelSimulatorInstall: jobMethod(),
         selectSimulator: {
             input: {
                 type: "object",

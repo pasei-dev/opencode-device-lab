@@ -173,6 +173,11 @@ test("unknown job IDs reject", async () => {
         waitForSimulatorInstall(udid, { interval: 1 }),
         /Simulator installation job not found/,
     );
-    assert.throws(() => simulatorInstall(udid), /Simulator installation job not found/);
-    assert.throws(() => cancelSimulatorInstall(udid), /Simulator installation job not found/);
+    for (const operation of [() => simulatorInstall(udid), () => cancelSimulatorInstall(udid)]) {
+        assert.throws(operation, error => {
+            assert.equal(error.deviceLabCode, "job-not-found");
+            assert.match(error.message, /Simulator installation job not found/);
+            return true;
+        });
+    }
 });

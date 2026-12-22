@@ -24,6 +24,10 @@ function execute(file, args, { timeout = 20000, signal, label = file, ...options
 const require = createRequire(import.meta.url);
 const playwrightCoreRoot = dirname(dirname(require.resolve("playwright-core/lib/coreBundle")));
 
+export function playwrightCli(resolve = id => require.resolve(id)) {
+    return join(dirname(resolve("playwright/package.json")), "cli.js");
+}
+
 export function headlessShell() {
     if (process.env.DEVICE_LAB_CHROMIUM_EXECUTABLE) return process.env.DEVICE_LAB_CHROMIUM_EXECUTABLE;
     // Public executablePath() targets full Chromium; default headless launch uses this pinned registry entry.
@@ -52,11 +56,15 @@ export async function downloadBrowser({
     status = browserStatus,
     root = packageRoot,
     node = nodeBin,
-    cli = process.env.DEVICE_LAB_PLAYWRIGHT_CLI || join(root, "node_modules", "playwright", "cli.js"),
+    cli = process.env.DEVICE_LAB_PLAYWRIGHT_CLI,
+    resolveCli = playwrightCli,
+    checkCli = stat,
 } = {}) {
     if (download !== true) throw Error("Explicit Chromium download approval is required.");
     if ((await status()).installed) return { installed: true, already: true };
-    await run(node, [cli, "install", "--only-shell", "chromium"], {
+    const executable = cli || resolveCli();
+    await checkCli(executable);
+    await run(node, [executable, "install", "--only-shell", "chromium"], {
         cwd: root,
         env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH || "0" },
         signal,

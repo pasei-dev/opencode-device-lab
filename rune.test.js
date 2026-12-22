@@ -36,6 +36,10 @@ function control(tree, key) {
     return find(node => node.name === "button" && node.args[0]?.key === key, tree)?.args[0];
 }
 
+function selection(tree, key) {
+    return find(node => node.name === "select" && node.args[0]?.key === key, tree)?.args[0];
+}
+
 function createHarness(options = {}) {
     const ui = new Proxy({}, {
         get: (_, name) => (...args) => ({ name, args }),
@@ -91,7 +95,9 @@ function createHarness(options = {}) {
             Available: () => true,
             CreateAsync(settings) {
                 embeds.push(settings);
-                return Promise.resolve(`embed-${embeds.length}`);
+                return Promise.resolve(options.createEmbed
+                    ? options.createEmbed(settings, embeds.length)
+                    : `embed-${embeds.length}`);
             },
             Close(id) { closed.push(id); },
             PostMessage(id, message) {
@@ -118,7 +124,9 @@ function createHarness(options = {}) {
                 } catch (error) {
                     return Promise.reject(error);
                 }
-                return Promise.resolve(output).then(value => ({ ok: true, json: { output: value } }));
+                return Promise.resolve(output).then(value => value?.ok === false && value?.json
+                    ? value
+                    : { ok: true, json: { output: value } });
             },
         },
         Sessions: { Routed: () => ({ id: sessionId }) },
@@ -200,6 +208,11 @@ function createHarness(options = {}) {
         await flush();
     }
 
+    async function close() {
+        panel.onClose({ sessionId });
+        await flush();
+    }
+
     function render(width = 800) {
         return panel.render({ Handler: action => action }, { sessionId, width });
     }
@@ -237,6 +250,7 @@ function createHarness(options = {}) {
         panel,
         command,
         focus,
+        close,
         flush,
         render,
         emitEmbed,
@@ -267,6 +281,45 @@ test("package focus uses local RPC, unwraps the origin, and shows Chromium setup
     assert.ok(h.signalReads() > 0);
     h.emitEmbed({ ready: true });
     assert.ok(find(node => node.name === "embed" && node.args[0]?.embed === "embed-1", h.render()));
+});
+
+test("reopening during companion startup leaves the replacement companion running", async () => {
+    const starting = deferred();
+    const h = createHarness({ responses: { companionStart: () => starting.promise } });
+
+    await h.focus();
+    assert.equal(h.method("companionStart").length, 1);
+    await h.close();
+    await h.focus();
+    assert.equal(h.method("companionStart").length, 2);
+
+    starting.resolve({ origin });
+    await h.flush();
+
+    assert.equal(h.method("companionStop").length, 0);
+    assert.equal(h.embeds.length, 1);
+    assert.equal(h.embeds[0].url, `${origin}#rune`);
+});
+
+test("a stale embed failure cannot stop the replacement companion", async () => {
+    const firstEmbed = deferred();
+    let creates = 0;
+    const h = createHarness({
+        createEmbed: () => ++creates === 1 ? firstEmbed.promise : "embed-replacement",
+    });
+
+    await h.focus();
+    assert.equal(h.embeds.length, 1);
+    await h.close();
+    await h.focus();
+    assert.equal(h.embeds.length, 2);
+    const stops = h.method("companionStop").length;
+
+    firstEmbed.reject(Error("Stale embed failed."));
+    await h.flush();
+
+    assert.equal(h.method("companionStop").length, stops);
+    assert.equal(h.closed.includes("embed-replacement"), false);
 });
 
 test("status, rendering, and dismissing Chromium approval never start a download", async () => {
@@ -326,6 +379,76 @@ test("approved Chromium setup states the download cost, polls, and updates the p
     assert.ok(h.toasts.some(toast => toast.kind === "info" && /Chromium is ready/.test(toast.message)));
 });
 
+test("Chromium automatic cleanup excludes manual cancellation until it settles", async () => {
+    const cancellation = deferred();
+    let cancel = () => cancellation.promise;
+    const h = createHarness({
+        confirm: true,
+        responses: {
+            installBrowser: () => ({ id: "browser-job", state: "running" }),
+            browserInstall: () => { throw Error("Chromium polling failed."); },
+            cancelBrowserInstall: () => cancel(),
+        },
+    });
+    await h.focus();
+
+    const installing = control(h.render(), "device-lab-setup-browser").onPress();
+    await h.flush();
+    await h.releaseWait();
+    assert.equal(h.method("cancelBrowserInstall").length, 1);
+    assert.equal(control(h.render(), "device-lab-setup-browser").disabled, true);
+    await control(h.render(), "device-lab-setup-browser").onPress();
+    assert.equal(h.method("cancelBrowserInstall").length, 1);
+
+    cancellation.reject(Error("Cancellation failed."));
+    await installing;
+    assert.equal(control(h.render(), "device-lab-setup-browser").text, "Cancel Chromium setup");
+    assert.equal(control(h.render(), "device-lab-setup-browser").disabled, false);
+    assert.ok(h.toasts.some(toast => toast.kind === "error" && toast.message === "Chromium polling failed."));
+
+    cancel = () => ({ id: "browser-job", state: "error" });
+    await control(h.render(), "device-lab-setup-browser").onPress();
+    assert.equal(h.method("cancelBrowserInstall").length, 2);
+    assert.equal(control(h.render(), "device-lab-setup-browser").text, "Set up Chromium");
+});
+
+test("manual Chromium cancellation stays busy and a missing job releases retry", async () => {
+    const cancellation = deferred();
+    let cancel = () => cancellation.promise;
+    const h = createHarness({
+        confirm: true,
+        responses: {
+            installBrowser: () => ({ id: "browser-job", state: "running" }),
+            cancelBrowserInstall: () => cancel(),
+        },
+    });
+    await h.focus();
+
+    const installing = control(h.render(), "device-lab-setup-browser").onPress();
+    await h.flush();
+    const cancelling = control(h.render(), "device-lab-setup-browser").onPress();
+    await h.flush();
+    assert.equal(h.method("cancelBrowserInstall").length, 1);
+    assert.equal(control(h.render(), "device-lab-setup-browser").disabled, true);
+    assert.equal(control(h.render(), "device-lab-mode").disabled, true);
+
+    cancellation.reject(Error("Cancellation failed."));
+    await cancelling;
+    assert.equal(control(h.render(), "device-lab-setup-browser").text, "Cancel Chromium setup");
+    assert.equal(control(h.render(), "device-lab-setup-browser").disabled, false);
+    assert.equal(control(h.render(), "device-lab-mode").disabled, true);
+
+    cancel = () => ({ ok: false, json: { type: "job-not-found", message: "Chromium installation job not found." } });
+    await control(h.render(), "device-lab-setup-browser").onPress();
+    await h.releaseWait();
+    await installing;
+    assert.deepEqual(h.method("cancelBrowserInstall").map(call => ({ ...call.input })), [
+        { id: "browser-job" }, { id: "browser-job" },
+    ]);
+    assert.equal(control(h.render(), "device-lab-setup-browser").text, "Set up Chromium");
+    assert.equal(control(h.render(), "device-lab-mode").disabled, false);
+});
+
 test("cancelling a pending Chromium start cancels its late job and ignores a ready result", async () => {
     const start = deferred();
     const h = createHarness({
@@ -353,6 +476,42 @@ test("cancelling a pending Chromium start cancels its late job and ignores a rea
     assert.equal(control(h.render(), "device-lab-setup-browser").text, "Set up Chromium");
     assert.equal(h.messages.some(entry => entry.message.run === true), false);
     assert.equal(h.toasts.some(toast => /Chromium is ready/.test(toast.message)), false);
+});
+
+test("a failed late Chromium cleanup retains the job for retry", async () => {
+    const start = deferred();
+    let cancelFails = true;
+    const h = createHarness({
+        confirm: true,
+        responses: {
+            installBrowser: () => start.promise,
+            cancelBrowserInstall: () => {
+                if (cancelFails) throw Error("Late cancellation failed.");
+                return { id: "late-browser-job", state: "error" };
+            },
+        },
+    });
+    await h.focus();
+
+    const installing = control(h.render(), "device-lab-setup-browser").onPress();
+    await h.flush();
+    await control(h.render(), "device-lab-setup-browser").onPress();
+    assert.equal(control(h.render(), "device-lab-setup-browser").disabled, true);
+    assert.equal(control(h.render(), "device-lab-mode").disabled, true);
+
+    start.resolve({ id: "late-browser-job", state: "running" });
+    await installing;
+    assert.equal(h.method("cancelBrowserInstall").length, 1);
+    assert.equal(control(h.render(), "device-lab-setup-browser").text, "Cancel Chromium setup");
+    assert.equal(control(h.render(), "device-lab-setup-browser").disabled, false);
+    assert.equal(control(h.render(), "device-lab-mode").disabled, true);
+    assert.ok(h.toasts.some(toast => toast.message === "Late cancellation failed."));
+
+    cancelFails = false;
+    await control(h.render(), "device-lab-setup-browser").onPress();
+    assert.equal(h.method("cancelBrowserInstall").length, 2);
+    assert.equal(control(h.render(), "device-lab-setup-browser").text, "Set up Chromium");
+    assert.equal(control(h.render(), "device-lab-mode").disabled, false);
 });
 
 test("cancelling Chromium polling stops before another poll and does not run", async () => {
@@ -418,6 +577,197 @@ test("cancelling iOS polling stops before another poll and does not run", async 
     assert.equal(h.method("simulatorInstall").length, 0);
     assert.equal(control(h.render(), "device-lab-setup-ios").text, "Set up iOS");
     assert.equal(h.messages.some(entry => entry.message.run === true), false);
+});
+
+test("superseded mode inventory cannot affect a newer iOS setup", async () => {
+    for (const outcome of ["resolve", "reject"]) {
+        const stale = deferred();
+        let inventories = 0;
+        const h = createHarness({
+            confirm: true,
+            select: iosDeviceType,
+            responses: {
+                simulators: () => ++inventories === 1 ? stale.promise : {
+                    devices: [], deviceTypes: [{ identifier: iosDeviceType, name: "iPhone 16 Pro" }], configured: null,
+                },
+                installSimulator: () => ({ id: "ios-job", state: "running" }),
+            },
+        });
+        await h.focus();
+        h.ready(url);
+        control(h.render(), "device-lab-mode").onPress();
+        await h.flush();
+        const installing = control(h.render(), "device-lab-setup-ios").onPress();
+        await h.flush();
+        assert.equal(h.method("installSimulator").length, 1, outcome);
+        const messages = h.messages.length;
+
+        if (outcome === "resolve") stale.resolve({ devices: [], deviceTypes: [], configured: null });
+        else stale.reject(Error("Stale inventory failed."));
+        await h.flush();
+
+        assert.equal(h.messages.length, messages, outcome);
+        assert.equal(control(h.render(), "device-lab-setup-ios").disabled, false, outcome);
+        assert.equal(find(node => node.name === "text" && node.args[0] === "Stale inventory failed.", h.render()), undefined, outcome);
+
+        await control(h.render(), "device-lab-setup-ios").onPress();
+        await h.releaseWait();
+        await installing;
+    }
+});
+
+test("a stale Simulator selection cannot start a preview during setup", async () => {
+    const selected = deferred();
+    const first = { udid: "UDID-1", name: "First Simulator" };
+    const second = { udid: "UDID-2", name: "Second Simulator" };
+    const inventory = {
+        devices: [first, second],
+        deviceTypes: [{ identifier: iosDeviceType, name: "iPhone 16 Pro" }],
+        configured: first.udid,
+    };
+    const h = createHarness({
+        confirm: true,
+        select: iosDeviceType,
+        responses: {
+            simulators: () => inventory,
+            selectSimulator: () => selected.promise,
+            installSimulator: () => ({ id: "ios-job", state: "running" }),
+        },
+    });
+    await h.focus();
+    h.ready(url);
+    control(h.render(), "device-lab-mode").onPress();
+    await h.flush();
+    h.emitEmbed({ busy: false });
+    h.messages.length = 0;
+    selection(h.render(), "device-lab-ios-device").onChange({ value: second.udid });
+    await h.flush();
+    const installing = control(h.render(), "device-lab-setup-ios").onPress();
+    await h.flush();
+    const messages = h.messages.length;
+
+    selected.resolve(second);
+    await h.flush();
+
+    assert.equal(h.messages.length, messages);
+    assert.equal(control(h.render(), "device-lab-setup-ios").disabled, false);
+    await control(h.render(), "device-lab-setup-ios").onPress();
+    await h.releaseWait();
+    await installing;
+});
+
+test("iOS automatic cleanup excludes manual cancellation until it settles", async () => {
+    const inventory = {
+        devices: [],
+        deviceTypes: [{ identifier: iosDeviceType, name: "iPhone 16 Pro" }],
+        configured: null,
+    };
+    const cancellation = deferred();
+    let cancel = () => cancellation.promise;
+    const h = createHarness({
+        confirm: true,
+        select: iosDeviceType,
+        responses: {
+            simulators: () => inventory,
+            installSimulator: () => ({ id: "ios-job", state: "running" }),
+            simulatorInstall: () => { throw Error("Simulator polling failed."); },
+            cancelSimulatorInstall: () => cancel(),
+        },
+    });
+    await h.focus();
+    control(h.render(), "device-lab-mode").onPress();
+    await h.flush();
+
+    const installing = control(h.render(), "device-lab-setup-ios").onPress();
+    await h.flush();
+    await h.releaseWait();
+    assert.equal(h.method("cancelSimulatorInstall").length, 1);
+    assert.equal(control(h.render(), "device-lab-setup-ios").disabled, true);
+    await control(h.render(), "device-lab-setup-ios").onPress();
+    assert.equal(h.method("cancelSimulatorInstall").length, 1);
+
+    cancellation.reject(Error("Cancellation failed."));
+    await installing;
+    assert.equal(control(h.render(), "device-lab-setup-ios").text, "Cancel iOS setup");
+    assert.equal(control(h.render(), "device-lab-setup-ios").disabled, false);
+    assert.ok(h.toasts.some(toast => toast.kind === "error" && toast.message === "Simulator polling failed."));
+
+    cancel = () => ({ id: "ios-job", state: "error" });
+    await control(h.render(), "device-lab-setup-ios").onPress();
+    assert.equal(h.method("cancelSimulatorInstall").length, 2);
+    assert.equal(control(h.render(), "device-lab-setup-ios").text, "Set up iOS");
+});
+
+test("a failed late iOS cleanup retains the job for retry", async () => {
+    const start = deferred();
+    const inventory = {
+        devices: [],
+        deviceTypes: [{ identifier: iosDeviceType, name: "iPhone 16 Pro" }],
+        configured: null,
+    };
+    let cancelFails = true;
+    const h = createHarness({
+        confirm: true,
+        select: iosDeviceType,
+        responses: {
+            simulators: () => inventory,
+            installSimulator: () => start.promise,
+            cancelSimulatorInstall: () => {
+                if (cancelFails) throw Error("Late iOS cancellation failed.");
+                return { id: "late-ios-job", state: "error" };
+            },
+        },
+    });
+    await h.focus();
+    control(h.render(), "device-lab-mode").onPress();
+    await h.flush();
+
+    const installing = control(h.render(), "device-lab-setup-ios").onPress();
+    await h.flush();
+    await control(h.render(), "device-lab-setup-ios").onPress();
+    start.resolve({ id: "late-ios-job", state: "running" });
+    await installing;
+
+    assert.equal(h.method("cancelSimulatorInstall").length, 1);
+    assert.equal(control(h.render(), "device-lab-setup-ios").text, "Cancel iOS setup");
+    assert.equal(control(h.render(), "device-lab-setup-ios").disabled, false);
+    assert.equal(control(h.render(), "device-lab-mode").disabled, true);
+    assert.equal(h.method("simulatorInstall").length, 0);
+
+    cancelFails = false;
+    await control(h.render(), "device-lab-setup-ios").onPress();
+    assert.equal(h.method("cancelSimulatorInstall").length, 2);
+    assert.equal(control(h.render(), "device-lab-setup-ios").text, "Set up iOS");
+    assert.equal(control(h.render(), "device-lab-mode").disabled, false);
+});
+
+test("a cancelled setup cannot apply a stale Simulator inventory", async () => {
+    const delayed = deferred();
+    const original = { udid: "UDID-OLD", name: "Original Simulator" };
+    const replacement = { udid: "UDID-NEW", name: "Replacement Simulator" };
+    const type = { identifier: iosDeviceType, name: "iPhone 16 Pro" };
+    let requests = 0;
+    const h = createHarness({
+        responses: {
+            simulators: () => ++requests === 1
+                ? { devices: [original], deviceTypes: [type], configured: original.udid }
+                : delayed.promise,
+        },
+    });
+    await h.focus();
+    control(h.render(), "device-lab-mode").onPress();
+    await h.flush();
+    assert.equal(selection(h.render(), "device-lab-ios-device").value, original.udid);
+
+    const installing = control(h.render(), "device-lab-setup-ios").onPress();
+    await h.flush();
+    await control(h.render(), "device-lab-setup-ios").onPress();
+    delayed.resolve({ devices: [replacement], deviceTypes: [type], configured: replacement.udid });
+    await installing;
+
+    assert.equal(selection(h.render(), "device-lab-ios-device").value, original.udid);
+    assert.equal(h.method("installSimulator").length, 0);
+    assert.equal(control(h.render(), "device-lab-setup-ios").text, "Set up iOS");
 });
 
 test("iOS setup selects a model, confirms the runtime cost, and polls installation", async () => {
