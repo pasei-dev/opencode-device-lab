@@ -1192,6 +1192,17 @@ test("native configure validates settings, changes bare and mode, and selects a 
     await h.flush();
     assert.equal(h.method("simulators").length, 1);
 
+    for (const [setting, value] of [
+        ["device", "se"], ["cpu", 4], ["network", "4g"], ["landscape", true],
+    ]) {
+        await assert.rejects(h.callTool("device_lab_action", {
+            action: "configure", setting, value,
+        }), /apply only to Device emulation/);
+    }
+    assert.equal(h.method("simulators").length, 1, "rejected iOS settings perform no RPC");
+    assert.equal(h.method("selectSimulator").length, 0);
+    assert.equal(h.messages.length, 0, "rejected iOS settings do not start a preview");
+
     await assert.rejects(h.callTool("device_lab_action", {
         action: "configure", setting: "simulator", value: "x".repeat(37),
     }), /Invalid simulator setting/);
@@ -1206,6 +1217,17 @@ test("native configure validates settings, changes bare and mode, and selects a 
     selection.resolve({});
     await h.flush();
     assert.equal(h.messages.length, 0, "Simulator selection does not start an unready preview");
+
+    await h.callTool("device_lab_action", { action: "configure", setting: "mode", value: "emulate" });
+    const switched = plain(await h.callTool("device_lab_action", {
+        action: "configure", setting: "mode", value: "ios",
+    }));
+    assert.equal(switched.result.config.simulator, "", "mode changes clear the previous explicit UDID");
+    await h.flush();
+    const status = plain(await h.callTool("device_lab_action", { action: "status" }));
+    assert.equal(status.result.config.simulator, configured.udid, "iOS mode uses the configured Simulator");
+    assert.equal(h.method("simulators").length, 2);
+    assert.equal(h.messages.length, 0, "mode changes do not start an unready preview");
     assert.equal(h.confirmations.length, 0);
     assert.equal(h.selections.length, 0);
 });
@@ -1238,7 +1260,8 @@ test("screenshot actions return an MCP PNG with metadata in text", async () => {
     const message = h.messages.find(item => item.message.action === "screenshot");
     assert.ok(message, "screenshot reached the visible embed");
     h.emitEmbed({ requestId: message.message.requestId, result: {
-        image: "cG5nLWZpeHR1cmU=", filename: "device-lab.png", width: 390, height: 844,
+        image: "cG5nLWZpeHR1cmU=", name: "device-lab.png", width: 390, height: 844,
+        url: "https://example.com/", generation: 3, mode: "emulate",
     } });
 
     const result = await pending;
@@ -1246,7 +1269,8 @@ test("screenshot actions return an MCP PNG with metadata in text", async () => {
     assert.equal(result.image, "cG5nLWZpeHR1cmU=");
     assert.equal(result.mimeType, "image/png");
     assert.deepEqual(JSON.parse(result.text), {
-        sessionId, action: "screenshot", filename: "device-lab.png", width: 390, height: 844,
+        sessionId, action: "screenshot", name: "device-lab.png", width: 390, height: 844,
+        url: "https://example.com/", generation: 3, mode: "emulate",
     });
 });
 

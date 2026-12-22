@@ -463,6 +463,10 @@ module.exports = plugin.defineWindow((ctx) => {
                 throw Error("Wait for the current Device Lab setup to finish before changing settings.");
             if (args.setting === "simulator" && state.config.mode !== "ios")
                 throw Error("Switch to Apple Simulator mode before selecting a Simulator.");
+            const iosDefaults = { device: "mini", cpu: 1, network: "native", landscape: false };
+            if (state.config.mode === "ios" && Object.hasOwn(iosDefaults, args.setting)
+                && args.value !== iosDefaults[args.setting])
+                throw Error("Device presets, throttling, and rotation apply only to Device emulation.");
             changeConfig(state, args.setting, args.value);
             return nativeResult(sessionId, args.action, state);
         }
@@ -985,7 +989,7 @@ module.exports = plugin.defineWindow((ctx) => {
             return;
         }
         if (key === "mode" && value === "ios") {
-            Object.assign(config, { device: "mini", cpu: 1, network: "native", landscape: false });
+            Object.assign(config, { device: "mini", cpu: 1, network: "native", landscape: false, simulator: "" });
             changed.Fire();
             task.spawn(async () => {
                 try {
