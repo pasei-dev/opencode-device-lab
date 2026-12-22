@@ -131,6 +131,7 @@ async function fakeInspector(t, pages) {
                     type: message.method ? "data" : "ack",
                     at: Date.now(),
                     key: sourcePage ? pageKey(sourcePage) : undefined,
+                    destinationId: outerArgument.WIRDestinationKey,
                     method: message.method,
                     id: message.id,
                     innerId: message.method === "Target.dispatchMessageFromTarget" ? JSON.parse(message.params.message).id : undefined,
@@ -169,7 +170,14 @@ async function fakeInspector(t, pages) {
             } else if (selector === "_rpc_forwardSocketSetup:") {
                 const page = pageFor(argument);
                 const targetId = page.targetId ?? `target-${page.id}`;
-                events.push({ type: "setup", at: Date.now(), key: pageKey(page), targetId });
+                events.push({
+                    type: "setup",
+                    at: Date.now(),
+                    key: pageKey(page),
+                    targetId,
+                    senderId: argument.WIRSenderKey,
+                });
+                page.onSetup?.({ argument, sendData, page, targetId });
                 if (page.holdSetup) return;
                 sendData(argument, {
                     method: "Target.targetCreated",
@@ -392,6 +400,75 @@ test("continues past a hidden matching tab that never completes target setup", a
     assert.equal(navigation.key, pageKey(pageB));
     assert.equal(navigation.targetId, "target-B");
     assert.equal(navigation.url, targetUrl);
+    assert.equal(state.href, finalHref);
+    assert.equal(state.timeOrigin, freshOrigin);
+    assert.notEqual(state.timeOrigin, 102);
+    assert.ok(freshOrigin >= navigation.at);
+    assert.equal(state.ready, "complete");
+    assert.equal(state.visibility, "visible");
+});
+
+test("rejects a delayed targetCreated sent to the previous sender", async t => {
+    let heldA;
+    const pageA = fakePage(1, targetUrl, 101, {
+        visibility: "hidden",
+        holdSetup: true,
+        targetId: "target-A",
+        onSetup({ argument, sendData }) {
+            heldA = { argument, sendData };
+        },
+    });
+    const finalHref = "https://example.com/from-sender-b/";
+    let freshOrigin;
+    const pageB = fakePage(2, targetUrl, 102, {
+        targetId: "target-B",
+        onSetup() {
+            assert.ok(heldA);
+            heldA.sendData(heldA.argument, {
+                method: "Target.targetCreated",
+                params: { targetInfo: { targetId: "target-A" } },
+            }, pageA);
+        },
+        onNavigate(url) {
+            assert.equal(url, targetUrl);
+            pageB.url = finalHref;
+            pageB.ready = "complete";
+            pageB.visibility = "visible";
+            freshOrigin = Date.now();
+            pageB.timeOrigin = freshOrigin;
+        },
+    });
+    const inspector = await fakeInspector(t, [pageA, pageB]);
+    let externalNavigations = 0;
+    const state = await load(inspector, () => { externalNavigations += 1; }, { timeout: 4500 });
+    assert.equal(externalNavigations, 0);
+    const aSetup = inspector.events.find(event => event.type === "setup" && event.key === pageKey(pageA));
+    const bSetup = inspector.events.find(event => event.type === "setup" && event.key === pageKey(pageB));
+    assert.ok(aSetup);
+    assert.ok(bSetup);
+    assert.notEqual(aSetup.senderId, bSetup.senderId);
+    const delayedEvents = inspector.events.filter(event =>
+        event.type === "data" && event.key === pageKey(pageA) &&
+        event.method === "Target.targetCreated" && event.targetId === "target-A");
+    assert.equal(delayedEvents.length, 1);
+    const delayed = delayedEvents[0];
+    assert.equal(delayed.destinationId, aSetup.senderId);
+    assert.notEqual(delayed.destinationId, bSetup.senderId);
+    assert.equal(delayed.hasPageIdentifier, false);
+    const bCreatedIndex = inspector.events.findIndex(event =>
+        event.type === "data" && event.key === pageKey(pageB) &&
+        event.method === "Target.targetCreated" && event.targetId === "target-B");
+    assert.ok(bCreatedIndex >= 0);
+    assert.equal(inspector.events.indexOf(delayed) + 1, bCreatedIndex);
+    const navigation = onlyNavigation(inspector);
+    assert.equal(navigation.key, pageKey(pageB));
+    assert.equal(navigation.targetId, "target-B");
+    assert.equal(navigation.url, targetUrl);
+    const bCalls = inspector.events.filter(event =>
+        event.key === pageKey(pageB) && (event.type === "state" || event.type === "navigate"));
+    assert.ok(bCalls.some(event => event.type === "state"));
+    assert.ok(bCalls.every(event => event.targetId === "target-B"));
+    assert.equal(bCalls.some(event => event.targetId === "target-A"), false);
     assert.equal(state.href, finalHref);
     assert.equal(state.timeOrigin, freshOrigin);
     assert.notEqual(state.timeOrigin, 102);

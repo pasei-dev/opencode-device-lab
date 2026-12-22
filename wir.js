@@ -218,6 +218,8 @@ class Inspector {
                 WIRSenderKey: this.senderId,
             });
         }
+        // Late messages addressed to the previous attachment must not identify this target.
+        this.senderId = randomUUID();
         this.attached = { appId: page.appId, pageId: page.id, key: page.key };
         this.targetId = null;
         this.send("_rpc_forwardSocketSetup:", {
