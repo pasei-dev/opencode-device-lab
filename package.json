@@ -13,7 +13,7 @@
   "exports": {
     ".": "./index.js",
     "./rpc": "./rpc.js",
-    "./gui-experimental": "./rune/plugin.toml"
+    "./gui-experimental": "./rune"
   },
   "files": [
     "index.js",
