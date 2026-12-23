@@ -563,8 +563,9 @@ module.exports = plugin.defineWindow((ctx) => {
             || state.installing || state.installCancelling || state.browserInstalling || state.browserCancelling)
             throw Error("Device Lab is not ready. Open the panel and wait for its first frame before running actions.");
         const fields = {};
-        for (const key of ["x", "y", "text", "key", "name", "dy", "image"])
+        for (const key of ["x", "y", "text", "key", "dy", "image"])
             if (args[key] !== undefined) fields[key] = args[key];
+        if (args.action === "button" && typeof args.value === "string") fields.name = args.value;
         if (fields.image !== undefined && typeof fields.image !== "boolean")
             throw Error("Frame image must be a boolean.");
         if (args.action === "frame") fields.image = fields.image ?? false;
@@ -616,7 +617,7 @@ module.exports = plugin.defineWindow((ctx) => {
     });
     ctx.AddMcpTool({
         name: "device_lab_action",
-        description: "Drive the visible Device Lab panel opened by rune_device_lab_open. Preview actions: frame, tap, text, key, button, scroll, back, forward, reload, benchmark, screenshot, show. In iOS Simulator mode button presses a hardware key such as volume-up, volume-down, mute or power. Native actions: status, configure, setup_chromium, cancel_chromium_setup, setup_ios, cancel_ios_setup, close. frame/status/screenshot return device {name,width,height,notch,safeArea}; tap coordinates use the frame's coordinate space, so keep UI clear of the notch and safe-area insets. Frame image=true returns evidence as an MCP image; screenshot returns a PNG and its Downloads name. setup_ios creates or reuses a Simulator for its deviceType. Setup starts a background job; poll status for progress. Download=true requires explicit user approval and host permission. Safari input stays in Apple Simulator.",
+        description: "Drive the visible Device Lab panel opened by rune_device_lab_open. Preview actions: frame, tap, text, key, button, scroll, back, forward, reload, benchmark, screenshot, show. In iOS Simulator mode button presses a hardware key named in value, such as volume-up, volume-down, mute or power. Native actions: status, configure, setup_chromium, cancel_chromium_setup, setup_ios, cancel_ios_setup, close. frame/status/screenshot return device {name,width,height,notch,safeArea}; tap coordinates use the frame's coordinate space, so keep UI clear of the notch and safe-area insets. Frame image=true returns evidence as an MCP image; screenshot returns a PNG and its Downloads name. setup_ios creates or reuses a Simulator for its deviceType. Setup starts a background job; poll status for progress. Download=true requires explicit user approval and host permission. Safari input stays in Apple Simulator.",
         inputSchema: {
             type: "object",
             properties: {
@@ -625,7 +626,6 @@ module.exports = plugin.defineWindow((ctx) => {
                 y: { type: "number" },
                 text: { type: "string", maxLength: 4096 },
                 key: { type: "string", minLength: 1, maxLength: 32 },
-                name: { type: "string", minLength: 1, maxLength: 32 },
                 dy: { type: "number" },
                 image: { type: "boolean" },
                 setting: { type: "string", enum: ["mode", "device", "cpu", "network", "landscape", "bare", "simulator"] },
