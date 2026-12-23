@@ -1,6 +1,6 @@
 {
   "name": "opencode-device-lab",
-  "version": "0.5.1",
+  "version": "0.5.0",
   "description": "Mobile previews, performance metrics, and optional real Safari testing for OpenCode Desktop",
   "license": "MIT",
   "type": "module",
