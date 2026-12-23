@@ -1,6 +1,6 @@
 id = "device-lab"
 name = "Device Lab"
-version = "0.5.0"
+version = "0.5.1"
 contract = "1.22"
 entry = "init.js"
 capabilities = ["embeds", "process", "server-rpc"]
