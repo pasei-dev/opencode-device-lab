@@ -218,10 +218,10 @@ function createFixture() {
             <meta charset="utf-8">
             <meta name="viewport" content="width=device-width">
             <style>
-                html,body{margin:0;width:100%;height:100%;background:white}
+                html,body{margin:0;width:100%;height:100%;background:white;overflow:hidden}
                 #red{position:fixed;left:0;top:0;width:360px;height:200px;margin:0;padding:0;border:0;border-radius:0;background:transparent;color:transparent;appearance:none;-webkit-appearance:none}
                 #red:active{background:transparent}
-                #q{position:fixed;left:0;top:400px;width:360px;height:120px;margin:0;padding:0;border:0;border-radius:0;background:white;color:transparent;caret-color:transparent;font:48px sans-serif;appearance:none;-webkit-appearance:none}
+                #q{position:fixed;left:0;top:300px;width:360px;height:120px;margin:0;padding:0;border:0;border-radius:0;background:white;color:transparent;caret-color:transparent;font:48px sans-serif;appearance:none;-webkit-appearance:none}
             </style>
             <button id="red" type="button" aria-label="Turn red"></button>
             <input id="q" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
@@ -403,6 +403,36 @@ async function samplePixel(image, x, y, expectedWidth, expectedHeight) {
     }
 }
 
+async function findGreen(image, expectedWidth, expectedHeight) {
+    const directory = await mkdtemp(join(tmpdir(), "device-lab-verify-ios-pane-"));
+    try {
+        const png = join(directory, "frame.png");
+        const bmp = join(directory, "frame.bmp");
+        await writeFile(png, image);
+        await exec("/usr/bin/sips", ["-s", "format", "bmp", png, "--out", bmp]);
+        const bitmap = await readFile(bmp);
+        assert.equal(bitmap.toString("ascii", 0, 2), "BM", "sips did not produce a BMP.");
+        const offset = bitmap.readUInt32LE(10);
+        const width = Math.abs(bitmap.readInt32LE(18));
+        const signedHeight = bitmap.readInt32LE(22);
+        const height = Math.abs(signedHeight);
+        assert.equal(width, expectedWidth, `Screenshot width was ${width}, expected ${expectedWidth}.`);
+        assert.equal(height, expectedHeight, `Screenshot height was ${height}, expected ${expectedHeight}.`);
+        // The keyboard can shift the page, so find the field's green rather
+        // than assume where iOS put it.
+        for (let y = 0; y < height; y += 2) {
+            const row = signedHeight > 0 ? height - 1 - y : y;
+            for (let x = 0; x < width; x += 2) {
+                const pixel = offset + (row * width + x) * 4;
+                if (bitmap[pixel] < 80 && bitmap[pixel + 1] > 200 && bitmap[pixel + 2] < 80) return { x, y };
+            }
+        }
+        return null;
+    } finally {
+        await rm(directory, { recursive: true, force: true });
+    }
+}
+
 async function screenshot(origin, id) {
     const result = await post(origin, { action: "screenshot", id });
     assert.equal(typeof result.image, "string", "The screenshot action returned no image.");
@@ -467,7 +497,7 @@ async function main() {
             y: Math.round(y * geometry.scale),
         });
         const button = pixelAt(180, 100);
-        const input = pixelAt(180, 460);
+        const input = pixelAt(180, 360);
         await check("live frame stream", async () => {
             const stream = await openFrameStream(origin, id);
             const timer = setTimeout(() => stream.abort(), 4000);
@@ -502,10 +532,8 @@ async function main() {
             await afterNextFrame(origin, id,
                 () => post(origin, { action: "tap", id, x: input.x, y: input.y }), "input tap");
             await afterNextFrame(origin, id, () => post(origin, { action: "text", id, text: "ok" }), "typing");
-            const pixel = await samplePixel(await screenshot(origin, id),
-                input.x, input.y, geometry.width, geometry.height);
-            assert.ok(pixel.g > 200 && pixel.r < 80 && pixel.b < 80,
-                `Typing pixel (${input.x},${input.y}) was rgb(${pixel.r},${pixel.g},${pixel.b}), expected green.`);
+            const found = await findGreen(await screenshot(origin, id), geometry.width, geometry.height);
+            assert.ok(found, "Typing did not turn the focused field green.");
         });
         await check("scrolling", () => post(origin, { action: "scroll", id, dy: 400 }));
         const chrome = await check("Apple chrome manifest", async () => {
