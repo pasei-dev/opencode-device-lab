@@ -39,19 +39,6 @@ let browserSetupJob;
 let browserSetupGeneration = 0;
 let browserRunPending = false;
 
-// One embed message cannot carry a full-resolution screenshot, so a large
-// image travels as indexed parts after a header that names the count.
-function reportResult(requestId, result) {
-    const image = typeof result?.image === "string" ? result.image : "";
-    const chunk = 256 * 1024;
-    if (image.length <= chunk) return report({ requestId, result });
-    const { image: _image, ...rest } = result;
-    const parts = Math.ceil(image.length / chunk);
-    report({ requestId, result: { ...rest, imageParts: parts } });
-    for (let index = 0; index < parts; index++)
-        report({ requestId, imagePart: index, image: image.slice(index * chunk, (index + 1) * chunk) });
-}
-
 function report(data) {
     const text = JSON.stringify(data);
     if (text === lastReport) return;
@@ -304,7 +291,7 @@ function command(action, fields = {}, requestId) {
                 }
             }
             if (requestId !== undefined) {
-                if (id === run) reportResult(requestId, result);
+                if (id === run) report({ requestId, result });
                 else report({ requestId, error: "The preview changed during the action." });
             }
         } catch (error) {
