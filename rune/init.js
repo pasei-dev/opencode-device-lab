@@ -20,8 +20,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const Process = ctx.GetService("Process");
     const Toast = ctx.GetService("Toast");
     const agentActions = [
-        "frame", "tap", "text", "key", "button", "scroll", "back", "forward", "reload", "benchmark",
-        "screenshot", "show",
+        "frame", "tap", "text", "key", "scroll", "back", "forward", "reload", "benchmark", "screenshot", "show",
     ];
     const nativeActions = [
         "status", "configure", "setup_chromium", "cancel_chromium_setup",
@@ -135,20 +134,6 @@ module.exports = plugin.defineWindow((ctx) => {
                 const request = agentRequests.get(message.requestId);
                 if (!request || request.sessionId !== state.sessionId) continue;
                 if (message.result?.device) state.device = message.result.device;
-                if (message.result?.imageParts) {
-                    request.image = { expected: message.result.imageParts, parts: [], result: message.result };
-                    continue;
-                }
-                if (message.imagePart !== undefined) {
-                    if (!request.image) continue;
-                    request.image.parts.push(message.image);
-                    if (request.image.parts.length < request.image.expected) continue;
-                    const { imageParts, ...result } = request.image.result;
-                    settleAgentRequest(message.requestId, null,
-                        { ...result, image: request.image.parts.join("") });
-                    changed.Fire();
-                    return;
-                }
                 settleAgentRequest(message.requestId,
                     message.error ? Error(String(message.error)) : null, message.result ?? {});
                 changed.Fire();
@@ -565,7 +550,6 @@ module.exports = plugin.defineWindow((ctx) => {
         const fields = {};
         for (const key of ["x", "y", "text", "key", "dy", "image"])
             if (args[key] !== undefined) fields[key] = args[key];
-        if (args.action === "button" && typeof args.value === "string") fields.name = args.value;
         if (fields.image !== undefined && typeof fields.image !== "boolean")
             throw Error("Frame image must be a boolean.");
         if (args.action === "frame") fields.image = fields.image ?? false;
@@ -617,7 +601,7 @@ module.exports = plugin.defineWindow((ctx) => {
     });
     ctx.AddMcpTool({
         name: "device_lab_action",
-        description: "Drive the visible Device Lab panel opened by rune_device_lab_open. Preview actions: frame, tap, text, key, button, scroll, back, forward, reload, benchmark, screenshot, show. In iOS Simulator mode button presses a hardware key named in value, such as volume-up, volume-down, mute or power. Native actions: status, configure, setup_chromium, cancel_chromium_setup, setup_ios, cancel_ios_setup, close. frame/status/screenshot return device {name,width,height,notch,safeArea}; tap coordinates use the frame's coordinate space, so keep UI clear of the notch and safe-area insets. Frame image=true returns evidence as an MCP image; screenshot returns a PNG and its Downloads name. setup_ios creates or reuses a Simulator for its deviceType. Setup starts a background job; poll status for progress. Download=true requires explicit user approval and host permission. Safari input stays in Apple Simulator.",
+        description: "Drive the visible Device Lab panel opened by rune_device_lab_open. Preview actions: frame, tap, text, key, scroll, back, forward, reload, benchmark, screenshot, show. Native actions: status, configure, setup_chromium, cancel_chromium_setup, setup_ios, cancel_ios_setup, close. frame/status/screenshot return device {name,width,height,notch,safeArea}; tap coordinates use the frame's coordinate space, so keep UI clear of the notch and safe-area insets. Frame image=true returns evidence as an MCP image; screenshot returns a PNG and its Downloads name. setup_ios creates or reuses a Simulator for its deviceType. Setup starts a background job; poll status for progress. Download=true requires explicit user approval and host permission. Safari input stays in Apple Simulator.",
         inputSchema: {
             type: "object",
             properties: {
